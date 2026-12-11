@@ -865,6 +865,60 @@ fd_wddm_get_mem_stats(int fd, unsigned long long *out_bo_bytes,
    return 0;
 }
 
+static int
+fd_wddm_pick_escape_fd(int fd, int *out_tmp_fd)
+{
+   *out_tmp_fd = -1;
+   if (fd >= FD_WDDM_BASE && fd < FD_WDDM_BASE + FD_WDDM_MAX)
+      return fd;
+   int chosen = -1;
+   AcquireSRWLockShared(&fds_lock);
+   for (int i = 0; i < FD_WDDM_MAX; i++) {
+      if (fds[i].refs > 0 && fds[i].escape != NULL) {
+         chosen = FD_WDDM_BASE + i;
+         break;
+      }
+   }
+   ReleaseSRWLockShared(&fds_lock);
+   if (chosen >= 0)
+      return chosen;
+   int tmp = fd_wddm_open_kmt();
+   if (tmp >= 0)
+      *out_tmp_fd = tmp;
+   return tmp;
+}
+
+void
+fd_wddm_set_scanout_hint(int fd, int enable)
+{
+   int tmp_fd = -1;
+   int use_fd = fd_wddm_pick_escape_fd(fd, &tmp_fd);
+   if (use_fd < 0)
+      return;
+   unsigned en = enable ? 1u : 0u;
+   (void)esc(use_fd, TOPAZGPU_NR_SCANOUT_HINT, &en, (unsigned)sizeof(en));
+   if (tmp_fd >= 0)
+      fd_wddm_close(tmp_fd);
+}
+
+void
+fd_wddm_wait_scanout_idle(int fd, unsigned bo, unsigned timeout_ms)
+{
+   if (bo == 0u)
+      return;
+   int tmp_fd = -1;
+   int use_fd = fd_wddm_pick_escape_fd(fd, &tmp_fd);
+   if (use_fd < 0)
+      return;
+   struct {
+      unsigned handle;
+      unsigned timeout_ms;
+   } req = { bo, timeout_ms };
+   (void)esc(use_fd, TOPAZGPU_NR_WAIT_SCANOUT_IDLE, &req, (unsigned)sizeof(req));
+   if (tmp_fd >= 0)
+      fd_wddm_close(tmp_fd);
+}
+
 int
 drmGetCap(int fd, uint64_t capability, uint64_t *value)
 {

@@ -22,6 +22,8 @@ int fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
 int fd_wddm_get_mem_stats(int fd, unsigned long long *out_bo_bytes,
                           unsigned long long *out_dontneed_bytes,
                           unsigned long long *out_max_bo_bytes);
+void fd_wddm_set_scanout_hint(int fd, int enable);
+void fd_wddm_wait_scanout_idle(int fd, unsigned bo, unsigned timeout_ms);
 #ifdef __cplusplus
 }
 #endif
