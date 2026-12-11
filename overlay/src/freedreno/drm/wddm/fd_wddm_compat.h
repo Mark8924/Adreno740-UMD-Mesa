@@ -19,6 +19,9 @@ int fd_wddm_close(int fd);
 int fd_wddm_open_shared_handle(int fd, void *hGlobalShare,
                                unsigned *out_bo, unsigned *out_offset,
                                unsigned *out_pitch, unsigned *out_size);
+int fd_wddm_get_mem_stats(int fd, unsigned long long *out_bo_bytes,
+                          unsigned long long *out_dontneed_bytes,
+                          unsigned long long *out_max_bo_bytes);
 #ifdef __cplusplus
 }
 #endif

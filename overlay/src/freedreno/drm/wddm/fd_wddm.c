@@ -847,6 +847,25 @@ drmGetVersion(int fd)
 void drmFreeVersion(drmVersionPtr v) { free(v); }
 
 int
+fd_wddm_get_mem_stats(int fd, unsigned long long *out_bo_bytes,
+                      unsigned long long *out_dontneed_bytes,
+                      unsigned long long *out_max_bo_bytes)
+{
+   struct topazgpu_mem_stats ms;
+   memset(&ms, 0, sizeof(ms));
+   int ret = esc(fd, TOPAZGPU_NR_GET_MEM_STATS, &ms, sizeof(ms));
+   if (ret != 0)
+      return ret;
+   if (out_bo_bytes)
+      *out_bo_bytes = ms.bo_bytes;
+   if (out_dontneed_bytes)
+      *out_dontneed_bytes = ms.dontneed_bytes;
+   if (out_max_bo_bytes)
+      *out_max_bo_bytes = ms.max_bo_bytes;
+   return 0;
+}
+
+int
 drmGetCap(int fd, uint64_t capability, uint64_t *value)
 {
    if (!value)

@@ -2878,6 +2878,75 @@ def main() -> None:
     )
     replace_once(
         tu_dev_cc,
+        "   return vk_physical_device_heap_budget_from_system(&physical_device->vk,\n"
+        "                                                     percent, heap_size,\n"
+        "                                                     heap_used);\n"
+        "}\n",
+        "   uint64_t budget = vk_physical_device_heap_budget_from_system(\n"
+        "      &physical_device->vk, percent, heap_size, heap_used);\n"
+        "#ifdef FD_WDDM\n"
+        "   /* Bound VK_EXT_memory_budget by live KMD global non-pageable GPU BO\n"
+        "    * headroom (excluding reclaimable MSM_MADV_DONTNEED cache and reserving\n"
+        "    * KMD's 128 MiB DWM headroom) so multi-process Windows UMA desktops see\n"
+        "    * true system-wide GPU pressure before hitting KMD OOM.\n"
+        "    */\n"
+        "   unsigned long long kmd_bo_bytes = 0, kmd_dn_bytes = 0, kmd_max_bytes = 0;\n"
+        "   if (fd_wddm_get_mem_stats(physical_device->local_fd,\n"
+        "                             &kmd_bo_bytes, &kmd_dn_bytes, &kmd_max_bytes) == 0 &&\n"
+        "       kmd_max_bytes > 0) {\n"
+        "      uint64_t reserve = 128ULL * 1024ULL * 1024ULL;\n"
+        "      if (reserve > kmd_max_bytes / 4ULL)\n"
+        "         reserve = kmd_max_bytes / 4ULL;\n"
+        "      uint64_t soft_cap = (kmd_max_bytes > reserve) ? (kmd_max_bytes - reserve) : 0ULL;\n"
+        "      uint64_t active_bo = (kmd_bo_bytes > kmd_dn_bytes)\n"
+        "         ? (kmd_bo_bytes - kmd_dn_bytes) : 0ULL;\n"
+        "      uint64_t kmd_avail = (soft_cap > active_bo) ? (soft_cap - active_bo) : 0ULL;\n"
+        "      uint64_t kmd_budget = heap_used + (uint64_t)((double)kmd_avail * (double)percent);\n"
+        "      kmd_budget = MIN2(heap_size, ROUND_DOWN_TO(kmd_budget, 1ULL << 20));\n"
+        "      budget = MIN2(budget, kmd_budget);\n"
+        "   }\n"
+        "#endif\n"
+        "   return budget;\n"
+        "}\n",
+        "src/freedreno/vulkan/tu_device.cc: bound VK_EXT_memory_budget by live KMD global BO headroom on FD_WDDM",
+    )
+    bo_cache_c = root / "src/freedreno/drm/freedreno_bo_cache.c"
+    replace_once(
+        bo_cache_c,
+        "#include \"freedreno_drmif.h\"\n"
+        "#include \"freedreno_drm_perfetto.h\"\n"
+        "#include \"freedreno_priv.h\"\n",
+        "#include \"freedreno_drmif.h\"\n"
+        "#include \"freedreno_drm_perfetto.h\"\n"
+        "#include \"freedreno_priv.h\"\n"
+        "#ifdef FD_WDDM\n"
+        "#include \"util/os_mman.h\"\n"
+        "#endif\n",
+        "src/freedreno/drm/freedreno_bo_cache.c: include util/os_mman.h on FD_WDDM",
+    )
+    replace_once(
+        bo_cache_c,
+        "   if (bucket) {\n"
+        "      struct timespec time;\n\n"
+        "      bo->funcs->madvise(bo, false);\n",
+        "   if (bucket) {\n"
+        "      struct timespec time;\n\n"
+        "#ifdef FD_WDDM\n"
+        "      /* KMD MsmShrinkPurge skips BOs with active UserMode CPU mappings for\n"
+        "       * Windows VAD safety. Unmap before marking MSM_MADV_DONTNEED so KMD\n"
+        "       * can purge cached BOs under pressure like Linux drm_vma_node_unmap().\n"
+        "       * On cache hit, __fd_bo_map() lazily re-maps bo->map on demand.\n"
+        "       */\n"
+        "      if (bo->map) {\n"
+        "         os_munmap(bo->map, bo->size);\n"
+        "         bo->map = NULL;\n"
+        "      }\n"
+        "#endif\n"
+        "      bo->funcs->madvise(bo, false);\n",
+        "src/freedreno/drm/freedreno_bo_cache.c: unmap bo->map before MSM_MADV_DONTNEED so KMD MsmShrinker can purge cached BOs",
+    )
+    replace_once(
+        tu_dev_cc,
         "   const VkImportMemoryFdInfoKHR *fd_info =\n"
         "      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);\n\n"
         "   const uint64_t alignment = mem->vk.alignment;\n\n"

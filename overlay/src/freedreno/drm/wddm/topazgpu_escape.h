@@ -31,6 +31,17 @@
 #define TOPAZGPU_NR_MMAP        0x1001          /* struct topazgpu_mmap: map a BO into the caller */
 #define TOPAZGPU_NR_MUNMAP      0x1002          /* struct topazgpu_mmap */
 #define TOPAZGPU_NR_GEM_BY_IOVA 0x1003          /* struct topazgpu_gem_by_iova */
+#define TOPAZGPU_NR_SCANOUT_HINT      0x1004
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005
+#define TOPAZGPU_NR_GET_MEM_STATS     0x1006    /* struct topazgpu_mem_stats */
+
+struct topazgpu_mem_stats {
+   unsigned long long bo_bytes;
+   unsigned long long dontneed_bytes;
+   unsigned long long max_bo_bytes;
+   unsigned int bo_count;
+   unsigned int reserved;
+};
 
 struct topazgpu_version {
    int major, minor, patch;
