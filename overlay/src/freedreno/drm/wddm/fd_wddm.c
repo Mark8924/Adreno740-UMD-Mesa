@@ -138,7 +138,7 @@ fd_wddm_kmt_notify_telemetry(struct fd_wddm_kmt_ctx *k)
 
    LARGE_INTEGER now;
    QueryPerformanceCounter(&now);
-   LONGLONG minTicks = (k->qpcFreq * 8LL) / 1000LL; /* <= 1 ping per 8 ms */
+   LONGLONG minTicks = (k->qpcFreq * 32LL) / 1000LL; /* <= 1 ping per 32 ms (~31 Hz, plenty for 1 Hz Task Manager) */
    if (k->lastTelemQpc > 0 && (now.QuadPart - k->lastTelemQpc) < minTicks)
       return;
 
