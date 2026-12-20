@@ -45,6 +45,21 @@ def main():
     source += ring[ring.index("static unsigned merge_bo_budget"):ring.index("static bool\nshould_defer(")]
     source += function(drm / "freedreno_ringbuffer_sp.c", "static bool\nshould_defer(")
     source += BO_STUBS + function(drm / "freedreno_bo.c", "static int\nbo_sync(")
+    start = ring.index("   out_fence->ufence = submit->fence;")
+    source += """
+static bool prepare(struct fd_submit_sp *fd_submit, struct fd_fence *out_fence) {
+   struct fd_submit *submit = &fd_submit->base;
+   bool has_shared = false;
+   simple_mtx_lock(&fence_lock);
+""" + ring[start:ring.index("   for (unsigned i = 0; i < fd_submit->nr_suballoc_bos;", start)] + """
+   simple_mtx_unlock(&fence_lock);
+   return has_shared;
+}
+"""
+    start = ring.index("   current->batch_bos =")
+    source += """
+static void accumulate(struct fd_submit_sp *current, const struct fd_submit_sp *tail) {
+""" + ring[start:ring.index("   /* Having an in fence", start)] + "}\n"
     source += "static void publish(struct pipe_fence_handle *fence, unsigned flags, int fencep) {\n"
     source += context.split("   if (fencep)\n", 1)[0] + "}\n" + TESTS
     with tempfile.TemporaryDirectory() as tmp:
@@ -165,12 +180,13 @@ static int wait_gpu(struct fd_pipe *pipe, const struct fd_fence *f, uint64_t ns)
    return failure;
 }
 #define FD_WDDM_MAX_BOS 65536u
-struct fd_bo { unsigned nr_fences; struct fd_fence **fences; };
-struct fd_submit { struct fd_pipe *pipe; };
+struct fd_bo { unsigned nr_fences; struct fd_fence **fences; unsigned alloc_flags; };
+struct fd_submit { struct fd_pipe *pipe; unsigned fence; };
 struct fd_submit_sp {
    struct fd_submit base;
    /* inline BO storage */
-   unsigned nr_bos, batch_bos;
+   struct fd_bo **bos;
+   unsigned nr_bos, batch_bos, merge_bos;
    int build_error;
 };
 #define to_fd_submit_sp(s) ((struct fd_submit_sp *)(s))
@@ -181,6 +197,12 @@ BO_STUBS = r"""
 #define FD_BO_PREP_FLUSH 8
 #define FD_BO_PREP_NOSYNC 4
 static int fence_lock, refs;
+#define FD_BO_SHARED 16
+static unsigned added;
+static void fd_bo_add_fence(struct fd_bo *bo, struct fd_fence *f) {
+   assert(fence_lock && (bo->nr_fences != 1 || bo->fences[0] != f));
+   added++;
+}
 static struct fd_fence *fd_fence_ref_locked(struct fd_fence *f) {
    assert(fence_lock);
    refs++;
@@ -266,7 +288,7 @@ int main(int argc, char **argv) {
    assert(fd_pipe_wait_timeout(&pipe, &f, 0) == 0);
    f.ufence = 1;
    struct fd_fence *group[5] = { &f, &f, &f, &f, &f };
-   struct fd_bo bo = { 5, group };
+   struct fd_bo bo = { 5, group, 0 };
    assert(bo_sync(&bo, FD_BO_PREP_NOSYNC) == -EBUSY && waited == 2 && !refs);
    assert(!bo_sync(&bo, FD_BO_PREP_FLUSH) && waited == 2 && !refs);
    failure = -EIO;
@@ -276,17 +298,34 @@ int main(int argc, char **argv) {
 
    struct fd_submit_sp submit = {0};
    submit.base.pipe = &pipe;
-   submit.nr_bos = 31;
-   assert(ARRAY_SIZE(submit.inline_bos) == 64);
-   submit.batch_bos = atoi(argv[1]);
+   assert(ARRAY_SIZE(submit.inline_bos) == 128);
+   struct fd_bo repeated = {1, group, FD_BO_SHARED};
+   struct fd_bo ambiguous = {2, group, 0};
+   struct fd_bo *inputs[] = {&repeated, &ambiguous, &bo};
+   struct fd_submit_sp current = {.bos = inputs, .nr_bos = 3};
+   assert(prepare(&current, &f)); /* even a duplicate must force shared sync */
+   assert(current.merge_bos == 2 && added == 2 && current.nr_bos == 3);
+   struct fd_fence other = {0};
+   current.merge_bos = 0;
+   repeated.alloc_flags = 0;
+   assert(!prepare(&current, &other) && current.merge_bos == 3 && added == 5);
+   /* Two 92-BO lists sharing 40 BOs fit the default 160-BO budget. */
+   struct fd_submit_sp tail = {.nr_bos = 92, .merge_bos = 92};
+   accumulate(&tail, NULL);
+   submit.nr_bos = 92;
+   submit.merge_bos = 52;
+   accumulate(&submit, &tail);
+   assert(submit.batch_bos == 184 && submit.merge_bos == 144);
+   assert(should_defer(&submit.base) == (atoi(argv[1]) >= 144));
+   submit.merge_bos = atoi(argv[1]);
    assert(should_defer(&submit.base));
    assert(!setenv("A740_FD_MERGE_BOS", "512", 1));
-   submit.batch_bos++;
+   submit.merge_bos++;
    assert(!should_defer(&submit.base));
    submit.nr_bos = 30;
    assert(should_defer(&submit.base));
    submit.nr_bos = 31;
-   submit.batch_bos = 31;
+   submit.merge_bos = 31;
    dev.deferred_cmds = 129;
    assert(!should_defer(&submit.base));
    struct fd_bo **bos = submit.inline_bos;

@@ -28,6 +28,11 @@ def main():
     source += function(vk / "wsi/wsi_common.c", "wsi_wddm_take_binary")
     source += function(wddm / "fd_wddm.c", "fd_wddm_wsi_buffer_count")
     source += function(wddm / "fd_wddm.c", "fd_wddm_scanout_count")
+    kopper = (args.mesa / "src/gallium/drivers/zink/zink_kopper.c").read_text()
+    start = kopper.index("   const bool infinite = timeout == UINT64_MAX;")
+    end = kopper.index("#endif", start) + len("#endif")
+    assert end < kopper.index("simple_mtx_lock(&cdt->swapchain->lock)", kopper.index("\nkopper_acquire("))
+    source += KOPPER + kopper[start:end] + "\n   return waits;\n}\n"
     win32 = (vk / "wsi/wsi_common_win32.cpp").read_text()
     start = win32.index("   unsigned num_images = create_info->minImageCount;")
     source += next(line for line in win32.splitlines()
@@ -45,6 +50,21 @@ static unsigned images(int mode, unsigned count, bool sw) {
                        input=source + TESTS, text=True, check=True)
         subprocess.run([exe], check=True)
 
+
+KOPPER = r"""
+#define DETECT_OS_WINDOWS 1
+enum { KOPPER_WIN32 = 1, VK_DRIVER_ID_MESA_TURNIP = 2 };
+#define zink_driverid(screen) driver
+#define util_queue_fence_is_signalled(f) (*(f))
+#define util_queue_fence_wait(f) (++waits, *(f) = true)
+static unsigned handoff(uint64_t timeout, bool async, int type, int driver,
+                        VkPresentModeKHR mode, bool done) {
+   unsigned waits = 0;
+   struct chain { struct { VkPresentModeKHR presentMode; } scci; bool present_fence; }
+      chain = {{mode}, done};
+   struct { bool async; int type; struct chain *swapchain; }
+      dt = {async, type, &chain}, *cdt = &dt;
+"""
 
 PRELUDE = r"""
 #include <assert.h>
@@ -110,14 +130,23 @@ static int vk_sync_wait(VkDevice d, struct vk_drm_syncobj *s, int value, int fla
 
 TESTS = r"""
 int main(void) {
+   assert(handoff(UINT64_MAX, true, 1, 2, VK_PRESENT_MODE_IMMEDIATE_KHR, false) == 1);
+   assert(handoff(UINT64_MAX, true, 1, 2, VK_PRESENT_MODE_MAILBOX_KHR, false) == 1);
+   assert(!handoff(UINT64_MAX, true, 1, 2, VK_PRESENT_MODE_IMMEDIATE_KHR, true));
+   assert(!handoff(UINT64_MAX, true, 1, 2, VK_PRESENT_MODE_FIFO_KHR, false));
+   assert(!handoff(UINT64_MAX, false, 1, 2, VK_PRESENT_MODE_IMMEDIATE_KHR, false));
+   assert(!handoff(UINT64_MAX, true, 0, 2, VK_PRESENT_MODE_IMMEDIATE_KHR, false));
+   assert(!handoff(UINT64_MAX, true, 1, 0, VK_PRESENT_MODE_IMMEDIATE_KHR, false));
+   assert(!handoff(0, true, 1, 2, VK_PRESENT_MODE_IMMEDIATE_KHR, false));
+   assert(!handoff(5000, true, 1, 2, VK_PRESENT_MODE_IMMEDIATE_KHR, false));
    struct vk_device d = {.copy_sync_payloads = 1, .submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE};
    struct vk_semaphore sem = {VK_SEMAPHORE_TYPE_BINARY, NULL, {1, 0, 17}};
    struct vk_fence fence = {NULL, 0, {1, 0, 23}};
    VkFence list[] = {&fence, &fence};
    int r = -1;
    const struct { const char *value; unsigned vulkan, native; } cases[] = {
-      {NULL, 6, 5}, {"4", 4, 4}, {"5", 5, 5}, {"6", 6, 5}, {"7", 7, 5}, {"8", 8, 5},
-      {"", 6, 5}, {"3", 6, 5}, {"9", 6, 5}, {"40", 6, 5}, {"5x", 6, 5},
+      {NULL, 6, 6}, {"4", 4, 4}, {"5", 5, 5}, {"6", 6, 6}, {"7", 7, 6}, {"8", 8, 6},
+      {"", 6, 6}, {"3", 6, 6}, {"9", 6, 6}, {"40", 6, 6}, {"5x", 6, 6},
    };
    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       option = cases[i].value;

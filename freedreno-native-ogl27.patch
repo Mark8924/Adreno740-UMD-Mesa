@@ -354,8 +354,23 @@ index 3a243b6..c5cf0c4 100644
  
  #ifdef HAVE_VALGRIND
  #include <memcheck.h>
+diff --git a/src/freedreno/drm/freedreno_ringbuffer.h b/src/freedreno/drm/freedreno_ringbuffer.h
+index 8962699..9fef0c0 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer.h
++++ b/src/freedreno/drm/freedreno_ringbuffer.h
+@@ -66,6 +66,10 @@ enum fd_ringbuffer_flags {
+  */
+ struct fd_submit *fd_submit_new(struct fd_pipe *pipe);
+
++#ifdef FD_WDDM
++void fd_submit_scanout_blit_src(struct fd_submit *submit, struct fd_bo *src);
++#endif
++
+ /* NOTE: all ringbuffer's create from the submit should be unref'd
+  * before destroying the submit.
+  */
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-index f18294c..fac1509 100644
+index f18294c..0290515 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
 @@ -14,6 +14,7 @@
@@ -422,7 +437,20 @@ index f18294c..fac1509 100644
  
           _mesa_hash_table_insert_pre_hashed(submit->bo_table, hash, bo,
                                              (void *)(uintptr_t)idx);
-@@ -210,9 +242,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+@@ -114,6 +146,12 @@ fd_submit_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo)
+    return check_append_bo(submit, bo, false);
+ }
+
++void
++fd_submit_scanout_blit_src(struct fd_submit *submit, struct fd_bo *src)
++{
++   to_fd_submit_sp(submit)->scanout_blit_src = src->handle;
++}
++
+ static void
+ fd_submit_suballoc_ring_bo(struct fd_submit *submit,
+                            struct fd_ringbuffer_sp *fd_ring, uint32_t size)
+@@ -210,19 +248,26 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
     for (unsigned i = 0; i < primary->u.nr_cmds; i++)
        fd_submit_append_bo(fd_submit, primary->u.cmds[i].ring_bo);
 
@@ -432,9 +460,18 @@ index f18294c..fac1509 100644
 +   /* BO cleanup also reads this shared deferred fence under fence_lock. */
 +   out_fence->ufence = submit->fence;
     for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
-       fd_bo_add_fence(fd_submit->bos[i], out_fence);
-       has_shared |= fd_submit->bos[i]->alloc_flags & FD_BO_SHARED;
-@@ -220,9 +252,9 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+-      fd_bo_add_fence(fd_submit->bos[i], out_fence);
+-      has_shared |= fd_submit->bos[i]->alloc_flags & FD_BO_SHARED;
++      struct fd_bo *bo = fd_submit->bos[i];
++      has_shared |= bo->alloc_flags & FD_BO_SHARED;
++      /* The same group already owns this BO. The MSM merge will
++       * deduplicate it, and fd_bo_add_fence would immediately return.
++       * Keep counting ambiguous cases and all BOs for the hard limit. */
++      if (bo->nr_fences == 1 && bo->fences[0] == out_fence)
++         continue;
++      fd_submit->merge_bos++;
++      fd_bo_add_fence(bo, out_fence);
+    }
     for (unsigned i = 0; i < fd_submit->nr_suballoc_bos; i++) {
        fd_bo_add_fence(fd_submit->suballoc_bos[i], out_fence);
     }
@@ -445,7 +482,7 @@ index f18294c..fac1509 100644
     fd_submit->in_fence_fd = (in_fence_fd == -1) ?
           -1 : os_dupfd_cloexec(in_fence_fd);
 
-@@ -236,13 +268,30 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+@@ -236,13 +281,30 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
     struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
     struct fd_pipe *pipe = submit->pipe;
  
@@ -481,7 +518,7 @@ index f18294c..fac1509 100644
 
     DEBUG_MSG("finish: %u", submit->fence);
  }
-@@ -305,14 +354,49 @@ flush_deferred_submits(struct fd_device *dev)
+@@ -305,14 +367,49 @@ flush_deferred_submits(struct fd_device *dev)
     }
  }
 
@@ -528,13 +565,13 @@ index f18294c..fac1509 100644
 +   if (fd_submit->nr_bos > 30) {
 +      static util_once_flag once = UTIL_ONCE_FLAG_INIT;
 +      util_call_once(&once, init_merge_bo_budget);
-+      if (fd_submit->batch_bos > merge_bo_budget)
++      if (fd_submit->merge_bos > merge_bo_budget)
 +         return false;
 +   }
 
     /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
      * cmds before we exceed the size of the ringbuffer, which results in
-@@ -347,6 +431,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -347,6 +444,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        flush_deferred_submits(dev);
     }
  
@@ -556,7 +593,7 @@ index f18294c..fac1509 100644
     list_addtail(&fd_submit_ref(submit)->node, &dev->deferred_submits);
  
     if (!dev->deferred_submits_fence)
-@@ -359,6 +458,12 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -359,6 +471,14 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        out_fence->use_fence_fd = true;
 
     bool has_shared = fd_submit_sp_flush_prep(submit, in_fence_fd, out_fence);
@@ -566,10 +603,12 @@ index f18294c..fac1509 100644
 +   current->batch_cmds = (tail ? tail->batch_cmds : 0) +
 +                         to_fd_ringbuffer_sp(submit->primary)->u.nr_cmds;
 +   current->batch_bos = (tail ? tail->batch_bos : 0) + current->nr_bos;
++   if (tail)
++      current->merge_bos += tail->merge_bos;
 
     /* Having an in fence means it is explicit sync*/
     if ((in_fence_fd != -1) && !dev->disable_explicit_sync_heuristic)
-@@ -400,7 +505,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+@@ -400,7 +520,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
  {
     struct fd_device *dev = pipe->dev;
 
@@ -578,7 +617,7 @@ index f18294c..fac1509 100644
        return;
 
     MESA_TRACE_FUNC();
-@@ -421,7 +526,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+@@ -421,7 +541,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
      * them to the kernel
      */
     pthread_mutex_lock(&flush_mtx);
@@ -587,7 +626,7 @@ index f18294c..fac1509 100644
        pthread_cond_wait(&flush_cnd, &flush_mtx);
     }
     pthread_mutex_unlock(&flush_mtx);
-@@ -444,10 +549,12 @@ fd_submit_sp_destroy(struct fd_submit *submit)
+@@ -444,10 +564,12 @@ fd_submit_sp_destroy(struct fd_submit *submit)
     slab_destroy_child(&fd_submit->ring_pool);
 
     fd_bo_del_array(fd_submit->bos, fd_submit->nr_bos);
@@ -602,7 +641,7 @@ index f18294c..fac1509 100644
 
     if (fd_submit->out_fence)
        fd_fence_del(fd_submit->out_fence);
-@@ -467,6 +574,10 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
+@@ -467,6 +589,10 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
     struct fd_submit_sp *fd_submit = calloc(1, sizeof(*fd_submit));
     struct fd_submit *submit;
 
@@ -614,10 +653,10 @@ index f18294c..fac1509 100644
     fd_submit->suballoc_bo_table = _mesa_pointer_hash_table_create(NULL);
 
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.h b/src/freedreno/drm/freedreno_ringbuffer_sp.h
-index 27d1873..060993c 100644
+index 27d1873..4ca5518 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.h
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h
-@@ -25,19 +25,30 @@
+@@ -25,19 +25,32 @@
   * (but still builds a bos table)
   */
  
@@ -632,12 +671,14 @@ index 27d1873..060993c 100644
 -   DECLARE_ARRAY(struct fd_bo *, bos);
 +   /* WDDM permits 65536 BOs, one beyond DECLARE_ARRAY's 16-bit count. */
 +   /* These are part of the heap-allocated submit, never the stack. */
-+   struct fd_bo *inline_bos[64], *inline_suballoc_bos[16];
++   struct fd_bo *inline_bos[128], *inline_suballoc_bos[16];
 +   struct fd_bo **bos;
 +   unsigned nr_bos, max_bos;
 +   int build_error;
 +   /* Finalized command count and conservative BO count through this submit. */
 +   unsigned batch_cmds, batch_bos;
++   unsigned merge_bos; /* soft budget, discount repeated group fences */
++   uint32_t scanout_blit_src; /* zero unless this is a single 2D blit */
  
     /* Keep a separate table of sub-alloc BOs.. the backing objects are
      * tracked in the main bos table (because this is what the kernel
@@ -666,7 +707,7 @@ index 944ce83..3494d02 100644
    'virtio/virtio_bo.c',
    'virtio/virtio_device.c',
 diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
-index d2608a1..6f758f7 100644
+index d2608a1..9696529 100644
 --- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 +++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 @@ -16,6 +16,14 @@
@@ -684,15 +725,16 @@ index d2608a1..6f758f7 100644
  static int
  flush_submit_list(struct list_head *submit_list)
  {
-@@ -28,19 +36,26 @@ flush_submit_list(struct list_head *submit_list)
+@@ -28,19 +36,27 @@ flush_submit_list(struct list_head *submit_list)
     };
     int ret;
 
 -   unsigned nr_cmds = 0;
 +   const unsigned nr_cmds = fd_submit->batch_cmds;
 +   struct drm_msm_gem_submit_cmd inline_cmds[16];
-+   struct drm_msm_gem_submit_bo inline_bos[64];
-+   _Static_assert(sizeof(inline_cmds) + sizeof(inline_bos) < 2048, "submit stack budget");
++   struct drm_msm_gem_submit_bo inline_bos[96];
++   uint32_t read_only = fd_submit->scanout_blit_src;
++   _Static_assert(sizeof(inline_cmds) + sizeof(inline_bos) <= 2048, "submit stack budget");
 +   struct drm_msm_gem_submit_cmd *cmds = inline_cmds;
 +   struct drm_msm_gem_submit_bo *submit_bos = inline_bos;
 
@@ -720,7 +762,7 @@ index d2608a1..6f758f7 100644
  
     unsigned cmd_idx = 0;
  
-@@ -50,6 +65,14 @@ flush_submit_list(struct list_head *submit_list)
+@@ -50,6 +66,14 @@ flush_submit_list(struct list_head *submit_list)
     foreach_submit_safe (submit, submit_list) {
        struct fd_ringbuffer_sp *deferred_primary =
           to_fd_ringbuffer_sp(submit->primary);
@@ -735,7 +777,7 @@ index d2608a1..6f758f7 100644
 
        for (unsigned i = 0; i < deferred_primary->u.nr_cmds; i++) {
           struct fd_bo *ring_bo = deferred_primary->u.cmds[i].ring_bo;
-@@ -59,6 +82,7 @@ flush_submit_list(struct list_head *submit_list)
+@@ -59,6 +83,7 @@ flush_submit_list(struct list_head *submit_list)
           cmds[cmd_idx].size = deferred_primary->u.cmds[i].size;
           cmds[cmd_idx].pad = 0;
           cmds[cmd_idx].nr_relocs = 0;
@@ -743,7 +785,17 @@ index d2608a1..6f758f7 100644
 
           cmd_idx++;
        }
-@@ -100,20 +124,16 @@ flush_submit_list(struct list_head *submit_list)
+@@ -77,6 +102,9 @@ flush_submit_list(struct list_head *submit_list)
+           * submit being merged, we expect to hit the fast-path as we add it
+           * to the current submit:
+           */
++         /* A prior use in the merged ioctl may have been a writer. */
++         if (read_only && fd_deferred_submit->bos[i]->handle == read_only)
++            read_only = 0;
+          fd_submit_append_bo(fd_submit, fd_deferred_submit->bos[i]);
+       }
+
+@@ -100,26 +128,24 @@ flush_submit_list(struct list_head *submit_list)
        req.flags |= MSM_SUBMIT_FENCE_FD_OUT;
     }
  
@@ -774,7 +826,15 @@ index d2608a1..6f758f7 100644
     }
  
     for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
-@@ -141,8 +161,11 @@ flush_submit_list(struct list_head *submit_list)
+       submit_bos[i].flags = fd_submit->bos[i]->reloc_flags;
+       submit_bos[i].handle = fd_submit->bos[i]->handle;
+       submit_bos[i].presumed = 0;
++      if (read_only && submit_bos[i].handle == read_only)
++         submit_bos[i].flags &= ~MSM_SUBMIT_BO_WRITE;
+    }
+
+    req.bos = VOID2U64(submit_bos);
+@@ -141,8 +167,11 @@ flush_submit_list(struct list_head *submit_list)
  
     msm_dump_rd(pipe, &req);
  
@@ -816,6 +876,29 @@ index de22b37..ae787e2 100644
     handle->stride = scanout->stride;
  
     return true;
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
+index 0ef43d9..7462332 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
+@@ -1417,6 +1417,18 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+    fd_batch_resource_read(batch, src);
+    fd_batch_resource_write(batch, dst);
+
++#ifdef FD_WDDM
++   /* This fresh nondraw batch emits exactly one RGBA blit. Only certify
++    * its initialized, single-plane scanout source. Keep aliases, metadata
++    * initialization and all general rendering on the conservative path. */
++   if ((src->b.b.bind & PIPE_BIND_SCANOUT) && src->layout.ubwc &&
++       (src->bo->alloc_flags & FD_BO_SCANOUT) && src->valid &&
++       !src->needs_ubwc_clear && !src->layout.is_mutable &&
++       !src->b.b.next && !dst->b.b.next && !src->stencil && !dst->stencil &&
++       src->bo->handle != dst->bo->handle)
++      fd_submit_scanout_blit_src(batch->submit, src->bo);
++#endif
++
+    fd_screen_unlock(ctx->screen);
+
+    assert(!batch->flushed);
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_context.h b/src/gallium/drivers/freedreno/a6xx/fd6_context.h
 index e27d81a..ec4209b 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_context.h
