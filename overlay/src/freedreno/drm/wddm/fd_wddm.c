@@ -550,6 +550,7 @@ fd_wddm_escape_needs_device(const void *data, unsigned size)
    case TOPAZGPU_NR_VERSION:
    case TOPAZGPU_NR_GET_CAP:
    case TOPAZGPU_NR_GET_MEM_STATS:
+   case TOPAZGPU_NR_DPU_UBWC_INFO:
       return 0;
    default:
       return 1;
@@ -2161,6 +2162,64 @@ fd_wddm_set_scanout_hint(int fd, int enable)
    (void)esc(use_fd, TOPAZGPU_NR_SCANOUT_HINT, &en, (unsigned)sizeof(en));
    if (tmp_fd >= 0)
       fd_wddm_close(tmp_fd);
+}
+
+int
+fd_wddm_dpu_ubwc_ready(int fd)
+{
+   const char *env = getenv("ADRENO_DPU_UBWC");
+   if (env != NULL && env[0] == '0' && env[1] == '\0')
+      return 0;
+   int tmp_fd = -1;
+   int use_fd = fd_wddm_pick_escape_fd(fd, &tmp_fd);
+   if (use_fd < 0)
+      return 0;
+   struct topazgpu_dpu_ubwc_info info;
+   memset(&info, 0, sizeof(info));
+   int ret = esc(use_fd, TOPAZGPU_NR_DPU_UBWC_INFO, &info, (unsigned)sizeof(info));
+   if (tmp_fd >= 0)
+      fd_wddm_close(tmp_fd);
+   return (ret == 0 && info.ready != 0u && info.scanout_eligible != 0u &&
+           info.ubwc_locked_out == 0u) ? 1 : 0;
+}
+
+int
+fd_wddm_get_bo_ubwc_meta(int fd, uint32_t handle,
+                         uint32_t *out_pixel_offset,
+                         uint32_t *out_pixel_pitch,
+                         uint32_t *out_flag_pitch,
+                         uint32_t *out_total_bytes)
+{
+   if (!handle)
+      return 0;
+   int tmp_fd = -1;
+   int use_fd = fd_wddm_pick_escape_fd(fd, &tmp_fd);
+   if (use_fd < 0)
+      return 0;
+   struct a740_ubwc_bo_meta_wire meta;
+   memset(&meta, 0, sizeof(meta));
+   struct drm_msm_gem_info req;
+   memset(&req, 0, sizeof(req));
+   req.handle = handle;
+   req.info   = MSM_INFO_GET_METADATA;
+   req.value  = (uint64_t)(uintptr_t)&meta;
+   req.len    = (uint32_t)sizeof(meta);
+   int ret = esc(use_fd, DRM_COMMAND_BASE + DRM_MSM_GEM_INFO, &req, (unsigned)sizeof(req));
+   if (tmp_fd >= 0)
+      fd_wddm_close(tmp_fd);
+   if (ret != 0 || req.len < sizeof(meta))
+      return 0;
+   if (meta.modifier != 0x0500000000000001ULL ||
+       meta.magic != A740_UBWC_META_MAGIC ||
+       meta.version != A740_UBWC_META_VERSION ||
+       (meta.flags & A740_UBWC_META_F_WZYX) == 0u ||
+       meta.pixel_pitch == 0u || meta.flag_pitch == 0u || meta.total_bytes == 0u)
+      return 0;
+   if (out_pixel_offset) *out_pixel_offset = meta.pixel_offset;
+   if (out_pixel_pitch)  *out_pixel_pitch  = meta.pixel_pitch;
+   if (out_flag_pitch)   *out_flag_pitch   = meta.flag_pitch;
+   if (out_total_bytes)  *out_total_bytes  = meta.total_bytes;
+   return 1;
 }
 
 void

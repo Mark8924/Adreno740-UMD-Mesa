@@ -35,6 +35,41 @@
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005
 #define TOPAZGPU_NR_GET_MEM_STATS     0x1006    /* struct topazgpu_mem_stats */
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
+#define TOPAZGPU_NR_DPU_UBWC_INFO     0x1009    /* struct topazgpu_dpu_ubwc_info */
+
+struct topazgpu_dpu_ubwc_info {
+    unsigned int ready;
+    unsigned int scanout_eligible;
+    unsigned int ubwc_dec_version;
+    unsigned int ubwc_static;
+    unsigned int ubwc_ctrl2;
+    unsigned int ubwc_pred_mode;
+    unsigned int highest_bank_bit;
+    unsigned int ubwc_swizzle;
+    unsigned int ubwc_flips;
+    unsigned int ubwc_errors;
+    unsigned int ubwc_locked_out;
+    unsigned int last_error_status;
+    unsigned int reserved[4];
+};
+
+#define A740_UBWC_META_MAGIC    0x34574255u /* 'UBW4' */
+#define A740_UBWC_META_VERSION  1u
+#define A740_UBWC_META_F_WZYX   0x1u
+
+struct a740_ubwc_bo_meta_wire {
+    unsigned long long modifier;
+    unsigned int magic;
+    unsigned int version;
+    unsigned int width;
+    unsigned int height;
+    unsigned int pixel_offset;
+    unsigned int pixel_pitch;
+    unsigned int flag_pitch;
+    unsigned int total_bytes;
+    unsigned int flags;
+    unsigned int reserved;
+};
 
 #define TOPAZGPU_SCANOUT_RETIRED            0u
 #define TOPAZGPU_SCANOUT_BUSY               1u
@@ -104,6 +139,7 @@ struct topazgpu_escape {
 #define TOPAZGPU_ALLOC_F_D3D12   0x2
 #define TOPAZGPU_ALLOC_F_PRESENT 0x4
 #define TOPAZGPU_ALLOC_F_VIDMM_BO 0x8
+#define TOPAZGPU_ALLOC_F_UBWC     0x10
 #define TOPAZGPU_GEM_F_VIDMM_SHELL 0x40000000u
 
 struct topazgpu_alloc {

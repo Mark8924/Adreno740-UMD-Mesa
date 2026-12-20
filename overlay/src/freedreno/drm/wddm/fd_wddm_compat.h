@@ -26,6 +26,12 @@ int fd_wddm_get_mem_stats(int fd, unsigned long long *out_bo_bytes,
                           unsigned long long *out_dontneed_bytes,
                           unsigned long long *out_max_bo_bytes);
 void fd_wddm_set_scanout_hint(int fd, int enable);
+int fd_wddm_dpu_ubwc_ready(int fd);
+int fd_wddm_get_bo_ubwc_meta(int fd, uint32_t handle,
+                             uint32_t *out_pixel_offset,
+                             uint32_t *out_pixel_pitch,
+                             uint32_t *out_flag_pitch,
+                             uint32_t *out_total_bytes);
 void fd_wddm_set_no_vidmm_hint(int enable);
 void fd_wddm_wait_scanout_idle(int fd, unsigned bo, unsigned timeout_ms);
 /* A successful transport still requires checking out_result. On V1, a
