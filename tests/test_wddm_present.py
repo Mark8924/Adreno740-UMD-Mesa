@@ -96,6 +96,7 @@ typedef struct vk_semaphore {
 } *VkSemaphore;
 static int result, pending, waits, many;
 static int vk_sync_wait(VkDevice d, struct vk_drm_syncobj *s, int value, int flags, uint64_t ns) {
+   (void)d; (void)s; (void)value;
    if (flags == VK_SYNC_WAIT_PENDING) {
       assert(ns == UINT64_MAX);
       ++pending;
@@ -109,7 +110,7 @@ static int vk_sync_wait(VkDevice d, struct vk_drm_syncobj *s, int value, int fla
 
 TESTS = r"""
 int main(void) {
-   struct vk_device d = {1, VK_QUEUE_SUBMIT_MODE_IMMEDIATE};
+   struct vk_device d = {.copy_sync_payloads = 1, .submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE};
    struct vk_semaphore sem = {VK_SEMAPHORE_TYPE_BINARY, NULL, {1, 0, 17}};
    struct vk_fence fence = {NULL, 0, {1, 0, 23}};
    VkFence list[] = {&fence, &fence};

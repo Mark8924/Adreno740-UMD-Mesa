@@ -70,7 +70,7 @@ struct fd_batch {
    pipe_framebuffer_state framebuffer;
    unsigned num_draws, cost, gmem_reason;
 };
-#define process_results(at) ((void)0)
+#define process_results(at) ((void)(at))
 #define fallback_use_bypass(batch) false
 /* autotune */
    return false;
@@ -127,7 +127,7 @@ static void init(tu_device *dev) {
 static uint64_t now, count = 42;
 static int calls, error;
 static uint64_t GetTickCount64() { return now; }
-static int tu_drm_get_param(int fd, int param, uint64_t *out) {
+static int tu_drm_get_param(int, int param, uint64_t *out) {
    assert(param == MSM_PARAM_FAULTS);
    ++calls;
    *out = count;
