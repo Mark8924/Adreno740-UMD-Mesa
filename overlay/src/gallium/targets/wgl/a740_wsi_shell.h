@@ -23,10 +23,12 @@ struct A740WsiShellHook {
    uint32_t alloc_cursor;
    volatile int32_t current_slot;
    uint32_t gem_bo[A740_WSI_SHELL_MAX_BUFFERS];
+   uint32_t alloc_flags;
 };
 
 typedef void (__cdecl *PFN_A740D11SetWsiShell)(A740WsiShellHook *);
 
-static_assert(sizeof(A740WsiShellHook) == 108);
+static_assert(sizeof(A740WsiShellHook) == 112);
 static_assert(offsetof(A740WsiShellHook, current_slot) == 40);
 static_assert(offsetof(A740WsiShellHook, gem_bo) == 44);
+static_assert(offsetof(A740WsiShellHook, alloc_flags) == 108);

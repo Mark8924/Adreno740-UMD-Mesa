@@ -1215,7 +1215,7 @@ index baf584c..35fdb63 100644
  }
  
  static void
-@@ -1919,3 +1967,34 @@ fd_resource_context_init(struct pipe_context *pctx)
+@@ -1919,3 +1967,90 @@ fd_resource_context_init(struct pipe_context *pctx)
     pctx->invalidate_resource = fd_invalidate_resource;
     pctx->get_sample_position = u_default_get_sample_position;
  }
@@ -1223,20 +1223,74 @@ index baf584c..35fdb63 100644
 +#ifdef FD_WDDM
 +bool
 +fd_wddm_export_scanout(struct pipe_resource *resource, uint32_t *name,
-+                       uint32_t *pitch, uint32_t *size, uint32_t *offset)
++                       uint32_t *pitch, uint32_t *size, uint32_t *offset,
++                       uint32_t *alloc_flags)
 +{
 +   if (!resource || !(resource->bind & PIPE_BIND_SCANOUT) ||
 +       resource->target != PIPE_TEXTURE_2D || resource->nr_samples > 1 ||
 +       resource->nr_storage_samples > 1)
 +      return false;
 +   struct fd_resource *rsc = fd_resource(resource);
-+   if (!rsc->bo || rsc->layout.tile_mode || rsc->layout.ubwc)
++   if (!rsc->bo)
++      return false;
++
++   uint32_t bytes = fd_bo_size(rsc->bo);
++   uint32_t gem = 0;
++   if (rsc->layout.ubwc) {
++      if (!fd_resource_ubwc_enabled(rsc, 0) || rsc->layout.is_mutable)
++         return false;
++      uint32_t flag_off = fd_resource_ubwc_offset(rsc, 0, 0);
++      uint32_t pix_off = fd_resource_offset(rsc, 0, 0);
++      uint32_t pix_pitch = fd_resource_pitch(rsc, 0);
++      uint32_t flag_pitch = fdl_ubwc_pitch(&rsc->layout, 0);
++      uint32_t total_bytes = (uint32_t)rsc->layout.size;
++      if (flag_off != 0 || pix_off < 4096 || (pix_off & 4095) != 0 ||
++          pix_pitch < 256 || (pix_pitch & 255) != 0 ||
++          flag_pitch < 64 || (flag_pitch & 63) != 0 ||
++          total_bytes <= pix_off || total_bytes > bytes ||
++          fd_bo_get_name(rsc->bo, &gem) || !gem)
++         return false;
++      struct {
++         uint64_t modifier;
++         uint32_t magic;
++         uint32_t version;
++         uint32_t width;
++         uint32_t height;
++         uint32_t pixel_offset;
++         uint32_t pixel_pitch;
++         uint32_t flag_pitch;
++         uint32_t total_bytes;
++         uint32_t flags;
++         uint32_t reserved;
++      } ubwc_meta = {
++         .modifier     = DRM_FORMAT_MOD_QCOM_COMPRESSED,
++         .magic        = 0x34574255u, /* 'UBW4' */
++         .version      = 1u,
++         .width        = resource->width0,
++         .height       = resource->height0,
++         .pixel_offset = pix_off,
++         .pixel_pitch  = pix_pitch,
++         .flag_pitch   = flag_pitch,
++         .total_bytes  = total_bytes,
++         .flags        = 0x1u, /* canonical WZYX (!is_mutable) */
++         .reserved     = 0u,
++      };
++      _Static_assert(sizeof(ubwc_meta) == 48, "UBW4 metadata wire size");
++      fd_bo_set_metadata(rsc->bo, &ubwc_meta, sizeof(ubwc_meta));
++      *name = gem;
++      *pitch = pix_pitch;
++      *size = total_bytes;
++      *offset = 0;
++      if (alloc_flags)
++         *alloc_flags = 0x10u; /* TOPAZGPU_ALLOC_F_UBWC */
++      return true;
++   }
++
++   if (rsc->layout.tile_mode)
 +      return false;
 +
 +   uint32_t stride = fd_resource_pitch(rsc, 0);
 +   uint32_t off = fd_resource_offset(rsc, 0, 0);
-+   uint32_t bytes = fd_bo_size(rsc->bo);
-+   uint32_t gem = 0;
 +   if (off || !stride || !bytes ||
 +       (uint64_t)stride < (uint64_t)resource->width0 * 4 ||
 +       (uint64_t)stride * resource->height0 > bytes ||
@@ -1247,6 +1301,8 @@ index baf584c..35fdb63 100644
 +   *pitch = stride;
 +   *size = bytes;
 +   *offset = off;
++   if (alloc_flags)
++      *alloc_flags = 0u;
 +   return true;
 +}
 +#endif
@@ -1254,19 +1310,20 @@ diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/dr
 index d3ad635..1379c33 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.h
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.h
-@@ -100,6 +100,11 @@ fd_resource_tracking_reference(struct fd_resource_tracking **ptr,
+@@ -100,6 +100,12 @@ fd_resource_tracking_reference(struct fd_resource_tracking **ptr,
     *ptr = track;
  }
  
 +#ifdef FD_WDDM
 +bool fd_wddm_export_scanout(struct pipe_resource *resource, uint32_t *name,
-+                            uint32_t *pitch, uint32_t *size, uint32_t *offset);
++                            uint32_t *pitch, uint32_t *size, uint32_t *offset,
++                            uint32_t *alloc_flags);
 +#endif
 +
  /**
   * A resource (any buffer/texture/image/etc)
   */
-@@ -147,7 +152,7 @@ struct fd_resource {
+@@ -147,7 +153,7 @@ struct fd_resource {
     /* LRZ */
     struct fdl_lrz_layout lrz_layout;
     bool lrz_valid : 1;

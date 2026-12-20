@@ -18,7 +18,7 @@
 #include "topazgpu_escape.h"
 
 extern "C" bool fd_wddm_export_scanout(pipe_resource *, uint32_t *, uint32_t *,
-                                       uint32_t *, uint32_t *);
+                                       uint32_t *, uint32_t *, uint32_t *);
 
 namespace {
 constexpr unsigned max_slots = FD_WDDM_SCANOUT_SLOTS;
@@ -332,10 +332,8 @@ struct Framebuffer : stw_winsys_framebuffer {
       templ.array_size = templ.depth0 = 1;
       templ.nr_samples = templ.nr_storage_samples = 1;
       templ.usage = PIPE_USAGE_DEFAULT;
-      templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR |
-                   PIPE_BIND_SHARED | PIPE_BIND_SCANOUT;
-      if (!screen->is_format_supported(screen, templ.format, templ.target, 1, 1, templ.bind))
-         return false;
+      unsigned base_bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW |
+                           PIPE_BIND_SHARED | PIPE_BIND_SCANOUT;
 
       A740WsiShellHook next = {};
       next.magic = A740_WSI_SHELL_MAGIC;
@@ -345,21 +343,69 @@ struct Framebuffer : stw_winsys_framebuffer {
       next.height = templ.height0;
       next.bo_count = count;
       pipe_resource *resources[max_slots] = {};
-      for (unsigned i = 0; i < count; ++i) {
-         fd_wddm_set_scanout_hint(fd, 1);
-         resources[i] = screen->resource_create(screen, &templ);
-         fd_wddm_set_scanout_hint(fd, 0);
-         uint32_t pitch, size, offset;
-         if (!resources[i] ||
-             !fd_wddm_export_scanout(resources[i], &next.gem_bo[i], &pitch, &size, &offset) ||
-             (i && (pitch != next.pitch || size != next.size || offset != next.bo_offset))) {
-            for (auto &res : resources)
-               pipe_resource_reference(&res, nullptr);
-            return false;
+
+      bool try_ubwc = (templ.width0 >= 16u &&
+                       screen->resource_create_with_modifiers != nullptr &&
+                       fd_wddm_dpu_ubwc_ready(fd) != 0);
+      bool allocated = false;
+      if (try_ubwc) {
+         pipe_resource ubwc_templ = templ;
+         ubwc_templ.bind = base_bind;
+         const uint64_t ubwc_mod = 0x0500000000000001ULL; /* DRM_FORMAT_MOD_QCOM_COMPRESSED */
+         if (screen->is_format_supported(screen, ubwc_templ.format, ubwc_templ.target, 1, 1, ubwc_templ.bind)) {
+            bool ubwc_ok = true;
+            for (unsigned i = 0; i < count; ++i) {
+               fd_wddm_set_scanout_hint(fd, 1);
+               resources[i] = screen->resource_create_with_modifiers(screen, &ubwc_templ, &ubwc_mod, 1);
+               fd_wddm_set_scanout_hint(fd, 0);
+               uint32_t pitch = 0, size = 0, offset = 0, alloc_flags = 0;
+               if (!resources[i] ||
+                   !fd_wddm_export_scanout(resources[i], &next.gem_bo[i], &pitch, &size, &offset, &alloc_flags) ||
+                   (alloc_flags & TOPAZGPU_ALLOC_F_UBWC) == 0u ||
+                   (i && (pitch != next.pitch || size != next.size ||
+                          offset != next.bo_offset || alloc_flags != next.alloc_flags))) {
+                  ubwc_ok = false;
+                  break;
+               }
+               next.pitch = pitch;
+               next.size = size;
+               next.bo_offset = offset;
+               next.alloc_flags = alloc_flags;
+            }
+            if (ubwc_ok) {
+               allocated = true;
+            } else {
+               for (auto &res : resources)
+                  pipe_resource_reference(&res, nullptr);
+               next.pitch = next.size = next.bo_offset = next.alloc_flags = 0;
+               for (unsigned i = 0; i < count; ++i)
+                  next.gem_bo[i] = 0;
+            }
          }
-         next.pitch = pitch;
-         next.size = size;
-         next.bo_offset = offset;
+      }
+
+      if (!allocated) {
+         templ.bind = base_bind | PIPE_BIND_LINEAR;
+         if (!screen->is_format_supported(screen, templ.format, templ.target, 1, 1, templ.bind))
+            return false;
+         for (unsigned i = 0; i < count; ++i) {
+            fd_wddm_set_scanout_hint(fd, 1);
+            resources[i] = screen->resource_create(screen, &templ);
+            fd_wddm_set_scanout_hint(fd, 0);
+            uint32_t pitch = 0, size = 0, offset = 0, alloc_flags = 0;
+            if (!resources[i] ||
+                !fd_wddm_export_scanout(resources[i], &next.gem_bo[i], &pitch, &size, &offset, &alloc_flags) ||
+                (i && (pitch != next.pitch || size != next.size ||
+                       offset != next.bo_offset || alloc_flags != next.alloc_flags))) {
+               for (auto &res : resources)
+                  pipe_resource_reference(&res, nullptr);
+               return false;
+            }
+            next.pitch = pitch;
+            next.size = size;
+            next.bo_offset = offset;
+            next.alloc_flags = alloc_flags;
+         }
       }
 
       // Keep both generations alive while the runtime changes allocations.
@@ -376,8 +422,9 @@ struct Framebuffer : stw_winsys_framebuffer {
          return false;
       }
       if (fd_wddm_trace_begin())
-         fprintf(stderr, "FD740 DXGI %ux%u buffers=%u flags=%x\n",
-                 next.width, next.height, count, flags);
+         fprintf(stderr, "FD740 DXGI %ux%u buffers=%u flags=%x layout=%s\n",
+                 next.width, next.height, count, flags,
+                 (next.alloc_flags & TOPAZGPU_ALLOC_F_UBWC) ? "ubwc" : "linear");
       release_slots(old);
       for (unsigned i = 0; i < count; ++i)
          slots[i].resource = resources[i];
@@ -474,6 +521,9 @@ freedreno_wgl_create_framebuffer(pipe_screen *screen, HWND window, int pixel_for
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_SRGB:
       format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      break;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+      format = DXGI_FORMAT_R10G10B10A2_UNORM;
       break;
    default:
       return nullptr;
