@@ -40,7 +40,7 @@ int fd_wddm_wait_scanout_idle_v2(int fd, uint32_t handle, uint32_t timeout_ms,
                                  uint32_t flags, uint64_t present_serial,
                                  uint32_t *out_result);
 int fd_wddm_has_scanout_v2(int fd);
-#define FD_WDDM_SCANOUT_SLOTS 5u
+#define FD_WDDM_SCANOUT_SLOTS 6u
 unsigned fd_wddm_wsi_buffer_count(void);
 unsigned fd_wddm_scanout_count(void);
 

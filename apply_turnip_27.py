@@ -5458,8 +5458,29 @@ tu_wddm_submit_writes(tu_device *dev, tu_msm_queue_submit *submit, bool enable)
         "src/gallium/drivers/zink/zink_screen.c: gate Turnip GPL off by default in Windows Zink (A740_ZINK_GPL=1 override)",
     )
 
-    # Keep partial swapchains private and unwind every failed creation path.
     zink_kopper_c = root / "src/gallium/drivers/zink/zink_kopper.c"
+    replace_once(
+        zink_kopper_c,
+        "   const bool infinite = timeout == UINT64_MAX;\n",
+        """   const bool infinite = timeout == UINT64_MAX;
+
+#if DETECT_OS_WINDOWS
+   /* Turnip already queues DXGI presents. Keep the next blocking acquire
+    * behind the previous SwapBuffers on Zink's flush queue. This fence
+    * covers QueuePresentKHR handoff. The WSI worker still waits for the
+    * producer and rotates DXGI. Wait before handling a resize or taking
+    * swapchain->lock, which kopper_present also needs. */
+   if (infinite && cdt->async && cdt->type == KOPPER_WIN32 &&
+       zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP &&
+       (cdt->swapchain->scci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+        cdt->swapchain->scci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR) &&
+       !util_queue_fence_is_signalled(&cdt->swapchain->present_fence))
+      util_queue_fence_wait(&cdt->swapchain->present_fence);
+#endif
+""",
+        "Kopper: order Turnip Win32 blocking acquire after the preceding present handoff",
+    )
+    # Keep partial swapchains private and unwind every failed creation path.
     replace_once(
         zink_kopper_c,
         "       free(cswap);\n"
