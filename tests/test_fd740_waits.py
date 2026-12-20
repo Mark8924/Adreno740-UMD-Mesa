@@ -82,7 +82,7 @@ PRELUDE = r"""
 #define util_call_once pthread_once
 #define PIPE_FLUSH_DEFERRED 1
 #define OS_TIMEOUT_INFINITE UINT64_MAX
-#define NSEC_PER_SEC 1000000000ULL
+#define NSEC_PER_SEC 1000000000LL
 #define clock_gettime fd_wddm_clock_gettime
 #ifndef CLOCK_MONOTONIC
 #define CLOCK_MONOTONIC 1
@@ -101,6 +101,7 @@ static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *freq) {
 #define QueryPerformanceCounter(t) ((t)->QuadPart = ticks)
 static int calls, failure;
 static int drmIoctl(int fd, unsigned long request, void *args) {
+   (void)fd; (void)request; (void)args;
    calls++;
    if (failure) { errno = failure; return -1; }
    if (calls == 2) return 0;
@@ -140,8 +141,9 @@ struct fd_pipe { struct fd_device *dev; struct control *control; struct funcs *f
 static int submitted, waited, recorded;
 static uint64_t budget;
 static int64_t os_time_get_nano(void) { return ticks * 100; }
-static void util_queue_fence_wait(struct util_queue_fence *f) { assert(false); }
+static void util_queue_fence_wait(struct util_queue_fence *f) { (void)f; assert(false); }
 static bool util_queue_fence_wait_timeout(struct util_queue_fence *f, int64_t deadline) {
+   (void)f; (void)deadline;
    return false;
 }
 static void flush_deferred_submits(struct fd_device *dev) {
@@ -184,7 +186,7 @@ static struct fd_fence *fd_fence_ref_locked(struct fd_fence *f) {
    refs++;
    return f;
 }
-static void fd_fence_del(struct fd_fence *f) { assert(!fence_lock); refs--; }
+static void fd_fence_del(struct fd_fence *f) { assert(f && !fence_lock); refs--; }
 static int fd_fence_wait(struct fd_fence *f) {
    assert(!fence_lock);
    return fd_pipe_wait_timeout(f->pipe, f, UINT64_MAX);
@@ -229,7 +231,7 @@ int main(int argc, char **argv) {
    struct fd_fence f = { .pipe = &pipe, .ufence = 7 };
    struct fd_context ctx = {0};
    struct fd_batch batch = { .ctx = &ctx };
-   struct pipe_fence_handle handle = { &batch, &f, &pipe };
+   struct pipe_fence_handle handle = { .batch = &batch, .fence = &f, .pipe = &pipe };
    batch.owner = &handle;
    dev.deferred_submits_fence = &f;
    publish(&handle, PIPE_FLUSH_DEFERRED, 1);

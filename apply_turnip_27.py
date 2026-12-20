@@ -4661,6 +4661,122 @@ wsi_win32_d3d11_async_worker(LPVOID arg)
         "src/freedreno/vulkan/tu_cmd_buffer.cc: guard NULL image->mem on WDDM shared/swapchain images in tu_cmd_render",
     )
 
+    # The MSM residency array is device-wide. Only dedicated, non-storage
+    # UBWC color images have a closed set of writers we can track precisely.
+    tu_vk = root / "src/freedreno/vulkan"
+
+    def wddm_after(file, anchor, body):
+        replace_once(tu_vk / file, anchor, anchor + "#ifdef FD_WDDM\n" + body + "#endif\n",
+                     f"{file}: UBWC submit writes ({anchor.strip()})")
+
+    wddm_after("tu_knl.h", "   uint32_t submit_bo_list_idx;\n",
+               "   bool wddm_implicit_writes; /* sticky across incompatible imports */\n")
+    wddm_after("tu_knl.h", "tu_bo_finish(struct tu_device *dev, struct tu_bo *bo);\n",
+               "void tu_wddm_set_image_writes(struct tu_device *dev, struct tu_bo *bo, bool tracked);\n")
+    wddm_after("tu_device.h", "   struct tu_image *image;\n",
+               "   bool wddm_track_writes; /* immutable after dedicated allocation */\n")
+    wddm_after("tu_device.cc", "      mem->image = NULL;\n   }\n", """
+   if (!mem->lazy && mem->bo &&
+       (mem->vk.export_handle_types || mem->vk.import_handle_type)) {
+      const tu_image *img = mem->image;
+      const VkImageUsageFlags2KHR allowed =
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+      mem->wddm_track_writes = img && img->layout[0].ubwc &&
+         img->vk.mip_levels == 1 && img->vk.array_layers == 1 &&
+         img->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+         !vk_format_is_depth_or_stencil(img->vk.format) &&
+         !(img->vk.usage & ~allowed) &&
+         !(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+      tu_wddm_set_image_writes(device, mem->bo, mem->wddm_track_writes);
+   }
+""")
+    wddm_after("tu_cmd_buffer.h", "   VkCommandBufferUsageFlags usage_flags;\n",
+               "   struct util_dynarray wddm_writes;\n")
+    wddm_after("tu_cmd_buffer.h", "extern const struct vk_command_buffer_ops tu_cmd_buffer_ops;\n", """
+static inline void
+tu_wddm_image_write(tu_cmd_buffer *cmd, const tu_image *image)
+{
+   if (!image || (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       !image->mem || !image->mem->wddm_track_writes)
+      return;
+
+   tu_bo *bo = image->mem->bo;
+   util_dynarray_foreach (&cmd->wddm_writes, struct tu_bo *, entry) {
+      if (*entry == bo)
+         return;
+   }
+   util_dynarray_append(&cmd->wddm_writes, bo);
+}
+""")
+    for op in ("clear", "fini"):
+        wddm_after("tu_cmd_buffer.cc", f"   util_dynarray_{op}(&cmd_buffer->vis_stream_bos);\n",
+                   f"   util_dynarray_{op}(&cmd_buffer->wddm_writes);\n")
+    wddm_after("tu_cmd_buffer.cc", "      VK_FROM_HANDLE(tu_cmd_buffer, secondary, pCmdBuffers[i]);\n",
+               "      util_dynarray_append_dynarray(&cmd->wddm_writes, &secondary->wddm_writes);\n")
+    wddm_after("tu_cmd_buffer.cc", "   tu_autotune::rp_ctx_t rp_ctx = NULL;\n", """
+   /* Includes dynamic rendering, resolves, GMEM stores and sysmem draws. */
+   for (unsigned i = 0; i < cmd_buffer->state.pass->attachment_count; ++i) {
+      const tu_image_view *view = cmd_buffer->state.attachments[i];
+      if (view)
+         tu_wddm_image_write(cmd_buffer, view->image);
+   }
+""")
+    for info in ("pBlitImageInfo", "pCopyBufferToImageInfo", "pCopyImageInfo", "pResolveImageInfo"):
+        wddm_after("tu_clear_blit.cc", f"   VK_FROM_HANDLE(tu_image, dst_image, {info}->dstImage);\n",
+                   "   tu_wddm_image_write(cmd, dst_image);\n")
+    wddm_after("tu_clear_blit.cc",
+               "   trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);\n",
+               "   tu_wddm_image_write(cmd, image);\n")
+
+    wddm_after("tu_knl_drm.h", "   struct util_dynarray command_bos;\n",
+               "   struct tu_cmd_buffer **wddm_cmds;\n   uint32_t wddm_count;\n")
+    wddm_after("tu_queue.cc", '#include "tu_knl.h"\n', '#include "tu_knl_drm.h"\n')
+    wddm_after("tu_queue.cc", "   if (!submit)\n      goto fail_create_submit;\n", """
+   static_cast<tu_msm_queue_submit *>(submit)->wddm_cmds = cmd_buffers;
+   static_cast<tu_msm_queue_submit *>(submit)->wddm_count = cmdbuf_count;
+""")
+    wddm_after("tu_knl_drm_msm.cc", "   return msm_common_get_param(fd, MSM_PIPE_3D0, param, value);\n}\n", """
+/* bo_mutex serializes list compaction, imports and the entire ioctl. Keep
+ * residency and READ intact, including implicit sync and DWM consumers. */
+void
+tu_wddm_set_image_writes(tu_device *dev, tu_bo *bo, bool tracked)
+{
+   mtx_lock(&dev->bo_mutex);
+   bo->wddm_implicit_writes |= !tracked;
+   auto &entry = dev->submit_bo_list[bo->submit_bo_list_idx];
+   if (bo->wddm_implicit_writes)
+      entry.flags |= MSM_SUBMIT_BO_WRITE;
+   else
+      entry.flags &= ~MSM_SUBMIT_BO_WRITE;
+   mtx_unlock(&dev->bo_mutex);
+}
+
+static void
+tu_wddm_submit_writes(tu_device *dev, tu_msm_queue_submit *submit, bool enable)
+{
+   for (uint32_t i = 0; i < submit->wddm_count; ++i) {
+      util_dynarray_foreach (&submit->wddm_cmds[i]->wddm_writes, struct tu_bo *, ptr) {
+         tu_bo *bo = *ptr;
+         if (bo->wddm_implicit_writes)
+            continue;
+         auto &entry = dev->submit_bo_list[bo->submit_bo_list_idx];
+         if (enable)
+            entry.flags |= MSM_SUBMIT_BO_WRITE;
+         else
+            entry.flags &= ~MSM_SUBMIT_BO_WRITE;
+      }
+   }
+}
+""")
+    wddm_after("tu_knl_drm_msm.cc", '         MESA_TRACE_SCOPE("DRM_MSM_GEM_SUBMIT");\n',
+               "         tu_wddm_submit_writes(queue->device, submit, true);\n")
+    wddm_after("tu_knl_drm_msm.cc",
+               "                                 DRM_MSM_GEM_SUBMIT,\n"
+               "                                 &req, sizeof(req));\n",
+               "         tu_wddm_submit_writes(queue->device, submit, false);\n")
+
     # =========================================================================
     # 13. Mesa 27.0 Zink OpenGL 4.6 WGL on Turnip 27.0 (adreno740_ogl[_x86].dll)
     #     - Direct pinned sibling vulkan_freedreno[_x86].dll ICD loader (ZERO vulkan-1.dll dep!)
