@@ -925,7 +925,7 @@ index e27d81a..ec4209b 100644
        uint32_t val : 8;
     };
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
-index e5ce65a..bdbc9e5 100644
+index e5ce65a..893b455 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 @@ -79,7 +79,7 @@ static enum a6xx_ztest_mode
@@ -957,11 +957,29 @@ index e5ce65a..bdbc9e5 100644
  
     return crb;
  }
+@@ -631,6 +631,17 @@ fd6_emit_3d_state(fd_cs &cs, struct fd6_emit *emit)
+          fd6_state_take_group(&emit->state, state, FD6_GROUP_PROG_FB_RAST);
+          break;
+       case FD6_GROUP_BLEND:
++#ifdef FD_WDDM
++         /* Remember blend changes across the entire cleared pass. A6xx
++          * does not call fd_blend_tracking() in its draw path.
++          */
++         if (ctx->batch->cleared && pfb->nr_cbufs == 1) {
++            if (ctx->blend->rt[0].blend_enable)
++               ctx->batch->gmem_reason |= FD_GMEM_BLEND_ENABLED;
++            if (ctx->blend->logicop_enable)
++               ctx->batch->gmem_reason |= FD_GMEM_LOGICOP_ENABLED;
++         }
++#endif
+          state = fd6_blend_variant<CHIP>(ctx->blend, pfb->samples, ctx->sample_mask)
+                     ->stateobj;
+          fd6_state_add_group(&emit->state, state, FD6_GROUP_BLEND);
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
-index aa8bf9a..91c16cf 100644
+index aa8bf9a..236b9e3 100644
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -7,6 +7,12 @@
+@@ -7,6 +7,13 @@
  #include "freedreno_batch.h"
  #include "freedreno_util.h"
 
@@ -969,29 +987,35 @@ index aa8bf9a..91c16cf 100644
 +#include "util/u_framebuffer.h"
 +
 +DEBUG_GET_ONCE_BOOL_OPTION(fd_smallpass_sysmem, "A740_FD_SMALLPASS_SYSMEM", true)
++DEBUG_GET_ONCE_NUM_OPTION(fd_sysmem_max_draws, "A740_FD_SYSMEM_MAX_DRAWS", 8)
 +#endif
 +
  /**
   * Tracks, for a given batch key (which maps to a FBO/framebuffer state),
   *
-@@ -177,6 +183,23 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -177,6 +184,28 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
           return fallback_use_bypass(batch);
     }
 
 +#ifdef FD_WDDM
-+   /* Avoid tiling large, short passes. Leave clear-only batches and
-+    * traffic above a color read + write per draw to the normal tuner.
-+    * Check the attachments too: fb->samples/layers can be zero.
++   /* One indexed multi-draw counts once. A color write plus depth test
++    * and write costs three, even when the initial clears avoid all loads.
++    * Leave restore traffic and longer passes to the normal tuner.
 +    */
-+   if (batch->num_draws >= 1 && batch->num_draws < 5 &&
-+       (uint64_t)pfb->width * pfb->height >= 3500000ULL &&
++   if (batch->num_draws && batch->num_draws <= 32 &&
++       (uint64_t)pfb->width * pfb->height >= 1920ULL * 1080 &&
 +       pfb->samples <= 1 && pfb->layers <= 1 &&
 +       pfb->nr_cbufs == 1 && pfb->cbufs[0].texture &&
-+       !(batch->gmem_reason & FD_GMEM_FB_READ) &&
-+       batch->cost <= 2 * batch->num_draws &&
++       !batch->restore && (batch->cleared & PIPE_CLEAR_COLOR0) &&
++       (!(batch->gmem_reason & FD_GMEM_DEPTH_ENABLED) ||
++        (batch->cleared & PIPE_CLEAR_DEPTH)) &&
++       !(batch->gmem_reason & (FD_GMEM_FB_READ | FD_GMEM_BLEND_ENABLED |
++                               FD_GMEM_LOGICOP_ENABLED | FD_GMEM_STENCIL_ENABLED)) &&
++       batch->cost <= 3 * batch->num_draws &&
 +       util_framebuffer_get_num_samples(pfb) == 1 &&
 +       util_framebuffer_get_num_layers(pfb) == 1 &&
-+       debug_get_option_fd_smallpass_sysmem())
++       debug_get_option_fd_smallpass_sysmem() &&
++       batch->num_draws <= debug_get_option_fd_sysmem_max_draws())
 +      return true;
 +#endif
 +

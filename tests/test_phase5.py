@@ -17,11 +17,14 @@ def main():
     parser.add_argument("mesa", type=Path, help="Mesa tree after both overlays")
     src = parser.parse_args().mesa / "src"
     fd = (src / "gallium/drivers/freedreno/freedreno_autotune.c").read_text()
+    emit = (src / "gallium/drivers/freedreno/a6xx/fd6_emit.cc").read_text()
     tu = (src / "freedreno/vulkan/tu_knl_drm_msm.cc").read_text()
     header = (src / "freedreno/vulkan/tu_device.h").read_text()
     wsi = (src / "vulkan/wsi/wsi_common_win32.cpp").read_text()
     # A fallthrough to Mesa's history lookup means no small-pass override.
-    source = HARNESS.replace("/* option */", section(fd, "DEBUG_GET_ONCE_BOOL_OPTION(", "\n"))
+    source = HARNESS.replace("/* option */", section(fd, "DEBUG_GET_ONCE_BOOL_OPTION(", "\n#endif"))
+    source = source.replace("/* blend */", section(
+        emit, "         if (ctx->batch->cleared && pfb->nr_cbufs == 1)", "#endif"))
     source = source.replace("/* autotune */", section(
         fd, "bool\nfd_autotune_use_bypass(", "   struct fd_batch_history *history = get_history"))
     source = source.replace("/* fields */", section(
@@ -53,8 +56,17 @@ static bool debug_get_bool_option(const char *name, bool fallback) {
 }
 #define DEBUG_GET_ONCE_BOOL_OPTION(id,name,fallback) \
    static bool debug_get_option_##id() { return debug_get_bool_option(name, fallback); }
+static int64_t draw_limit = 8;
+#define DEBUG_GET_ONCE_NUM_OPTION(id,name,fallback) \
+   static int64_t debug_get_option_##id() { \
+      assert(!strcmp(name, "A740_FD_SYSMEM_MAX_DRAWS") && fallback == 8); \
+      return draw_limit; \
+   }
 /* option */
-enum { FD_GMEM_FB_READ = 1, BLEND = 2 };
+enum { FD_GMEM_CLEARS_DEPTH_STENCIL = 1, FD_GMEM_DEPTH_ENABLED = 2,
+       FD_GMEM_STENCIL_ENABLED = 4, FD_GMEM_BLEND_ENABLED = 8,
+       FD_GMEM_LOGICOP_ENABLED = 16, FD_GMEM_FB_READ = 32 };
+enum { PIPE_CLEAR_DEPTH = 1, PIPE_CLEAR_COLOR0 = 4 };
 struct pipe_framebuffer_state {
    unsigned width, height, samples, layers, nr_cbufs;
    struct { bool texture; unsigned nr_samples; } cbufs[2];
@@ -68,7 +80,7 @@ struct context { screen_state *screen; };
 struct fd_batch {
    context *ctx;
    pipe_framebuffer_state framebuffer;
-   unsigned num_draws, cost, gmem_reason;
+   unsigned num_draws, cost, gmem_reason, cleared, restore;
 };
 #define process_results(at) ((void)(at))
 #define fallback_use_bypass(batch) false
@@ -76,26 +88,48 @@ struct fd_batch {
    return false;
 }
 static void test_passes() {
-   screen_state screen = {BLEND | FD_GMEM_FB_READ};
-   context ctx = {&screen};
-   fd_batch b = {&ctx, {2500, 1400, 0, 0, 1, {{true, 0}}, 1, 1}, 1, 2, BLEND};
+   screen_state screen = {63};
+   context owner = {&screen};
+   const unsigned depth = FD_GMEM_CLEARS_DEPTH_STENCIL | FD_GMEM_DEPTH_ENABLED;
+   const unsigned clear = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH;
+   fd_batch b = {&owner, {1920, 1080, 0, 0, 1, {{true, 0}}, 1, 1}, 1, 3, depth, clear, 0};
    auto bypass = [&]() { return fd_autotune_use_bypass(nullptr, &b); };
    auto &fb = b.framebuffer;
    assert(bypass());
    fb.width--; assert(!bypass());
-   fb.width = 1920; fb.height = 1080; assert(!bypass());
-   fb.width = 2560; fb.height = 1440; assert(bypass());
-   fb.width = 3048; fb.height = 2032;
-   b.num_draws = 4; b.cost = 8; assert(bypass());
+   fb.width = 3048; fb.height = 2032; assert(bypass());
+   b.num_draws = 8; b.cost = 24; assert(bypass());
    b.cost++; assert(!bypass());
-   b.cost = 0;
-   b.num_draws = 0; assert(!bypass());
-   b.num_draws = 5; assert(!bypass());
-   b.num_draws = 500; assert(!bypass());
-   b.num_draws = 1;
+   b.num_draws = 9; assert(!bypass());
+   draw_limit = 9; assert(bypass());
+   draw_limit = 512;
+   b.num_draws = 512; assert(!bypass());
+   b.num_draws = 0; b.cost = 0; assert(!bypass());
+   b.num_draws = 1; b.cost = 3;
+   draw_limit = 0; assert(!bypass());
+   draw_limit = 8;
+   b.cleared = PIPE_CLEAR_DEPTH; assert(!bypass());
+   b.cleared = PIPE_CLEAR_COLOR0; assert(!bypass());
+   b.gmem_reason = 0; b.cost = 1; assert(bypass());
+   b.cleared = 0; assert(!bypass());
+   b.cleared = clear; b.cost = 3; b.gmem_reason = depth;
+   b.restore = PIPE_CLEAR_COLOR0; assert(!bypass());
+   b.restore = PIPE_CLEAR_DEPTH; assert(!bypass());
+   b.restore = 0;
+   struct Blend { struct { bool blend_enable; } rt[1]; bool logicop_enable; } blend = {};
+   auto track = [&]() {
+      struct { fd_batch *batch; Blend *blend; } state = {&b, &blend}, *ctx = &state;
+      auto *pfb = &fb;
+      /* blend */
+   };
+   blend.rt[0].blend_enable = true; track();
+   blend.rt[0].blend_enable = false; track(); assert(!bypass());
+   b.gmem_reason = depth;
+   blend.logicop_enable = true; track(); assert(!bypass());
+   b.gmem_reason = FD_GMEM_STENCIL_ENABLED; assert(!bypass());
    b.gmem_reason = FD_GMEM_FB_READ; assert(!bypass());
-   b.gmem_reason = 4; assert(!bypass());
-   b.gmem_reason = BLEND;
+   b.gmem_reason = 64; assert(!bypass());
+   b.gmem_reason = depth;
    fb.nr_cbufs = 0; assert(!bypass());
    fb.nr_cbufs = 2; assert(!bypass());
    fb.nr_cbufs = 1;
