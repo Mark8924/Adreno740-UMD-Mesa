@@ -470,8 +470,11 @@ bool present_resource(stw_winsys_framebuffer *base, pipe_resource *resource,
    if (!producer || !fb->chain || index >= fb->count || resource != fb->slots[index].resource)
       return false;
    UINT sync = interval < 0 ? 1 : interval > 4 ? 4 : interval;
-   if (!sync && !fb->thread)
+   if (!sync && !fb->thread) {
       fb->thread = CreateThread(nullptr, 0, Framebuffer::run, fb, 0, nullptr);
+      if (fb->thread)
+         SetThreadPriority(fb->thread, THREAD_PRIORITY_ABOVE_NORMAL);
+   }
    bool async = !sync && fb->thread;
    Job job = {};
    {
