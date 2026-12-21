@@ -1,5 +1,5 @@
 diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
-index 6eda810..6314b77 100644
+index 6eda810..57c4a31 100644
 --- a/src/freedreno/drm/freedreno_bo.c
 +++ b/src/freedreno/drm/freedreno_bo.c
 @@ -488,22 +488,51 @@ fd_bo_fini_common(struct fd_bo *bo)
@@ -39,11 +39,11 @@ index 6eda810..6314b77 100644
 +      int ret = 0;
 +      if (op == FD_BO_PREP_FLUSH) {
 +         fd_fence_flush(f);
-+         ret = p_atomic_read(&f->submit_done) ? f->submit_error : -EIO;
++         ret = fd_fence_submitted(f) ? f->submit_error : -EIO;
 +      } else if (op & FD_BO_PREP_NOSYNC) {
 +         /* Shared BOs have UNKNOWN state. Don't turn NOSYNC into a
 +          * blocking userspace wait before the kernel's busy check. */
-+         ret = p_atomic_read(&f->submit_done) ?
++         ret = fd_fence_submitted(f) ?
 +            fd_pipe_wait_timeout(f->pipe, f, 0) : -EBUSY;
 +         if (ret == -ETIMEDOUT)
 +            ret = -EBUSY;
@@ -192,10 +192,26 @@ index 1e32014..f6beb18 100644
           fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_ACTIVE);
           return bo;
 diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
-index 6c64e64..95ab3bd 100644
+index 6c64e64..2868a5a 100644
 --- a/src/freedreno/drm/freedreno_device.c
 +++ b/src/freedreno/drm/freedreno_device.c
-@@ -135,6 +135,17 @@ fail:
+@@ -122,6 +122,15 @@ out:
+       dev->default_heap = fd_bo_heap_new(dev, 0);
+    }
+
++#ifdef FD_WDDM
++   /* One ordered MSM stream per device, including across pipe switches. */
++   if (debug_get_bool_option("A740_FD_THREADED_SUBMIT", true) &&
++       !util_queue_init(&dev->submit_queue, "sq", 8, 1, 0, NULL)) {
++      memset(&dev->submit_queue, 0, sizeof(dev->submit_queue));
++      ERROR_MSG("submit queue unavailable, using synchronous MSM submits");
++   }
++#endif
++
+    return dev;
+
+ fail:
+@@ -135,6 +144,17 @@ fail:
  struct fd_device *
  fd_device_new_dup(int fd)
  {
@@ -213,7 +229,7 @@ index 6c64e64..95ab3bd 100644
     int dup_fd = os_dupfd_cloexec(fd);
     struct fd_device *dev = fd_device_new(dup_fd);
     if (dev)
-@@ -142,6 +153,7 @@ fd_device_new_dup(int fd)
+@@ -142,6 +162,7 @@ fd_device_new_dup(int fd)
     else
        close(dup_fd);
     return dev;
@@ -221,10 +237,36 @@ index 6c64e64..95ab3bd 100644
  }
  
  /* Convenience helper to open the drm device and return new fd_device:
-@@ -210,8 +222,13 @@ fd_device_del(struct fd_device *dev)
-    if (fd_device_threaded_submit(dev))
-       util_queue_destroy(&dev->submit_queue);
+@@ -172,6 +193,12 @@ fd_device_ref(struct fd_device *dev)
+ void
+ fd_device_purge(struct fd_device *dev)
+ {
++#ifdef FD_WDDM
++   /* The screen still owns a device reference. Drain through job cleanup
++    * here so fd_submit_del() cannot drop the last ref on the worker. */
++   if (fd_device_threaded_submit(dev))
++      util_queue_finish(&dev->submit_queue);
++#endif
+    fd_bo_cache_cleanup(&dev->bo_cache, 0);
+    fd_bo_cache_cleanup(&dev->ring_cache, 0);
+ }
+@@ -182,6 +209,9 @@ fd_device_del(struct fd_device *dev)
+    if (!unref(&dev->refcnt))
+       return;
  
++   if (fd_device_threaded_submit(dev))
++      util_queue_destroy(&dev->submit_queue);
++
+    fd_rd_output_fini(&dev->rd);
+
+    assert(list_is_empty(&dev->deferred_submits));
+@@ -207,11 +237,13 @@ fd_device_del(struct fd_device *dev)
+    _mesa_hash_table_destroy(dev->handle_table, NULL);
+    _mesa_hash_table_destroy(dev->name_table, NULL);
+
+-   if (fd_device_threaded_submit(dev))
+-      util_queue_destroy(&dev->submit_queue);
+-
 -   if (dev->closefd)
 +   if (dev->closefd) {
 +#ifdef FD_WDDM
@@ -237,7 +279,7 @@ index 6c64e64..95ab3bd 100644
     free(dev);
  }
 diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
-index 4f96c15..8038a3e 100644
+index 4f96c15..33cd7a9 100644
 --- a/src/freedreno/drm/freedreno_drmif.h
 +++ b/src/freedreno/drm/freedreno_drmif.h
 @@ -98,6 +98,8 @@ struct fd_fence {
@@ -249,7 +291,28 @@ index 4f96c15..8038a3e 100644
     uint32_t kfence;     /* kernel fence */
     uint32_t ufence;     /* userspace fence */
  
-@@ -223,7 +225,7 @@ struct fd_bo {
+@@ -108,11 +110,20 @@ struct fd_fence {
+    bool use_fence_fd;
+ };
+
++/* ready starts signalled. Only the worker's release store publishes
++ * the final group ufence, MSM kfence and submit_error together. */
++static inline bool
++fd_fence_submitted(const struct fd_fence *f)
++{
++   return __atomic_load_n(&f->submit_done, __ATOMIC_ACQUIRE);
++}
++
+ struct fd_fence *fd_fence_new(struct fd_pipe *pipe, bool use_fence_fd);
+ struct fd_fence *fd_fence_ref(struct fd_fence *f);
+ struct fd_fence *fd_fence_ref_locked(struct fd_fence *f);
+ void fd_fence_del(struct fd_fence *f);
+ void fd_fence_del_locked(struct fd_fence *f);
++void fd_fence_sp_kick(const struct fd_fence *fence);
+ void fd_fence_flush(struct fd_fence *f);
+ int fd_fence_wait(struct fd_fence *f);
+
+@@ -223,7 +234,7 @@ struct fd_bo {
        NO_CACHE = 0,
        BO_CACHE = 1,
        RING_CACHE = 2,
@@ -259,7 +322,7 @@ index 4f96c15..8038a3e 100644
     /* Most recent index in submit's bo table, used to optimize the common
      * case where a bo is used many times in the same submit.
 diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
-index 53b7228..bd9d64f 100644
+index 53b7228..3dc76f0 100644
 --- a/src/freedreno/drm/freedreno_pipe.c
 +++ b/src/freedreno/drm/freedreno_pipe.c
 @@ -8,6 +8,7 @@
@@ -278,10 +341,10 @@ index 53b7228..bd9d64f 100644
 +   /* ready starts signalled, even before a deferred submit is queued.
 +    * A poll must kick that submit, but must not wait on a worker or GPU.
 +    * A later GPU write must never mask a failed submission. */
-+   if (!p_atomic_read(&fence->submit_done)) {
++   if (!fd_fence_submitted(fence)) {
 +      uint64_t start = timeout && timeout != UINT64_MAX ? os_time_get_nano() : 0;
 +      fd_fence_sp_kick(fence);
-+      if (!p_atomic_read(&fence->submit_done)) {
++      if (!fd_fence_submitted(fence)) {
 +         if (!timeout)
 +            return -ETIMEDOUT;
 +         struct util_queue_fence *ready = (struct util_queue_fence *)&fence->ready;
@@ -289,7 +352,7 @@ index 53b7228..bd9d64f 100644
 +            util_queue_fence_wait(ready);
 +         else if (!util_queue_fence_wait_timeout(ready, start + timeout))
 +            return -ETIMEDOUT;
-+         if (!p_atomic_read(&fence->submit_done))
++         if (!fd_fence_submitted(fence))
 +            return -EIO;
 +      }
 +      if (start) {
@@ -319,10 +382,10 @@ index 53b7228..bd9d64f 100644
      * fd_pipe_sp_flush() and just rely on the util_queue_fence_wait()
      */
 +#ifdef FD_WDDM
-+   if (p_atomic_read(&f->submit_done))
++   if (fd_fence_submitted(f))
 +      return;
 +   fd_fence_sp_kick(f);
-+   if (p_atomic_read(&f->submit_done))
++   if (fd_fence_submitted(f))
 +      return;
 +#else
     fd_pipe_flush(f->pipe, f->ufence);
@@ -331,19 +394,10 @@ index 53b7228..bd9d64f 100644
  }
 
 diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
-index 3a243b6..c5cf0c4 100644
+index 3a243b6..5f540e9 100644
 --- a/src/freedreno/drm/freedreno_priv.h
 +++ b/src/freedreno/drm/freedreno_priv.h
-@@ -369,6 +369,8 @@ struct fd_pipe {
-    const struct fd_pipe_funcs *funcs;
- };
-
-+void fd_fence_sp_kick(const struct fd_fence *fence);
-+
- uint32_t fd_pipe_emit_fence(struct fd_pipe *pipe, struct fd_ringbuffer *ring);
-
- static inline void
-@@ -496,8 +498,8 @@ bool fd_dbg(void);
+@@ -496,8 +496,8 @@ bool fd_dbg(void);
        mesa_loge("%s:%d: " fmt, __func__, __LINE__, ##__VA_ARGS__);             \
     } while (0)
  
@@ -370,7 +424,7 @@ index 8962699..9fef0c0 100644
   * before destroying the submit.
   */
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-index f18294c..0290515 100644
+index f18294c..fd435b2 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
 @@ -14,6 +14,7 @@
@@ -381,7 +435,7 @@ index f18294c..0290515 100644
 
  #include "freedreno_ringbuffer_sp.h"
 
-@@ -35,6 +36,31 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
+@@ -35,10 +36,35 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
                        enum fd_ringbuffer_flags flags);
  
  
@@ -413,7 +467,12 @@ index f18294c..0290515 100644
  static inline bool
  check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
  {
-@@ -53,7 +79,10 @@ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool che
+-   uint32_t idx = READ_ONCE(bo->idx);
++   uint32_t idx = __atomic_load_n(&bo->idx, __ATOMIC_RELAXED);
+
+    if (unlikely((idx >= submit->nr_suballoc_bos) ||
+        (submit->suballoc_bos[idx] != bo))) {
+@@ -53,12 +79,15 @@ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool che
        } else if (unlikely(check)) {
           return false;
        } else {
@@ -425,7 +484,22 @@ index f18294c..0290515 100644
  
           _mesa_hash_table_insert_pre_hashed(
                 submit->suballoc_bo_table, hash, bo, (void *)(uintptr_t)idx);
-@@ -96,7 +125,10 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
+       }
+-      bo->idx = idx;
++      __atomic_store_n(&bo->idx, idx, __ATOMIC_RELAXED);
+    }
+
+    return true;
+@@ -83,7 +112,7 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
+     * different submits.  But it is not legal to use the same submit
+     * from different threads.
+     */
+-   uint32_t idx = READ_ONCE(bo->idx);
++   uint32_t idx = __atomic_load_n(&bo->idx, __ATOMIC_RELAXED);
+
+    if (unlikely((idx >= submit->nr_bos) || (submit->bos[idx] != bo))) {
+       uint32_t hash = _mesa_hash_pointer(bo);
+@@ -96,12 +125,15 @@ check_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
        } else if (unlikely(check)) {
           return ~0;
        } else {
@@ -437,6 +511,12 @@ index f18294c..0290515 100644
  
           _mesa_hash_table_insert_pre_hashed(submit->bo_table, hash, bo,
                                              (void *)(uintptr_t)idx);
+       }
+-      bo->idx = idx;
++      __atomic_store_n(&bo->idx, idx, __ATOMIC_RELAXED);
+    }
+
+    return idx;
 @@ -114,6 +146,12 @@ fd_submit_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo)
     return check_append_bo(submit, bo, false);
  }
@@ -489,7 +569,7 @@ index f18294c..0290515 100644
 -   fd_submit->flush_submit_list(&fd_submit->submit_list);
 +   int ret = fd_submit->flush_submit_list(&fd_submit->submit_list);
 +   fd_submit->out_fence->submit_error = ret;
-+   p_atomic_set(&fd_submit->out_fence->submit_done, 1);
++   __atomic_store_n(&fd_submit->out_fence->submit_done, 1, __ATOMIC_RELEASE);
 +   if (ret) {
 +      /* An early allocation failure can leave deferred references unmerged. */
 +      foreach_submit_safe (pending, &fd_submit->submit_list) {
@@ -876,16 +956,103 @@ index de22b37..ae787e2 100644
     handle->stride = scanout->stride;
  
     return true;
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+index b25d6aa..dc963b7 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -3037,8 +3037,10 @@ tc_buffer_map(struct pipe_context *_pipe,
+
+    void *ret = pipe->buffer_map(pipe, tres->latest ? tres->latest : resource,
+                                 level, usage, box, transfer);
+-   threaded_transfer(*transfer)->valid_buffer_range = &tres->valid_buffer_range;
+-   threaded_transfer(*transfer)->cpu_storage_mapped = false;
++   if (ret) {
++      threaded_transfer(*transfer)->valid_buffer_range = &tres->valid_buffer_range;
++      threaded_transfer(*transfer)->cpu_storage_mapped = false;
++   }
+
+    if (!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC))
+       tc_clear_driver_thread(tc);
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
-index 0ef43d9..7462332 100644
+index 0ef43d9..ba108b9 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
-@@ -1417,6 +1417,18 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+@@ -1392,6 +1392,45 @@ fd6_resolve_tile(struct fd_batch *batch, fd_cs &cs, uint32_t base,
+ }
+ FD_GENX(fd6_resolve_tile);
+
++#ifdef FD_WDDM
++DEBUG_GET_ONCE_BOOL_OPTION(fd_batch_uploads, "A740_FD_BATCH_UPLOADS", true)
++
++/* Only accumulate copies from a persistent upload buffer into the same
++ * private buffer. Neither endpoint may have another pending batch. Using
++ * the tracked resources avoids caching weak pointers across orphaning.
++ */
++static bool
++can_batch_upload(struct fd_context *ctx, struct fd_resource *src,
++                 struct fd_resource *dst, const struct pipe_blit_info *info) assert_dt
++{
++   if (src->b.b.target != PIPE_BUFFER || dst->b.b.target != PIPE_BUFFER ||
++       !(src->b.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) ||
++       dst->b.b.flags || src->b.is_shared || dst->b.is_shared ||
++       ((src->bo->alloc_flags | dst->bo->alloc_flags) & FD_BO_SHARED) ||
++       src->bo->handle == dst->bo->handle ||
++       info->src.box.width <= 0 || info->src.box.width > 256 * 1024 ||
++       ctx->batch || !ctx->screen->reorder || ctx->in_fence_fd != -1 ||
++       ctx->cond_query || !list_is_empty(&ctx->acc_active_queries) ||
++       !list_is_empty(&ctx->hw_active_queries) || !debug_get_option_fd_batch_uploads())
++      return false;
++
++   struct fd_batch *batch = ctx->batch_nondraw;
++   fd_screen_lock(ctx->screen);
++   bool eligible;
++   if (!batch) {
++      eligible = !src->track->batch_mask && !dst->track->batch_mask;
++   } else {
++      eligible = batch->upload_copies && !batch->fence && !batch->barrier &&
++                 batch->update_seqno == ctx->update_count &&
++                 !src->track->write_batch && dst->track->write_batch == batch &&
++                 src->track->batch_mask == (1u << batch->idx) &&
++                 dst->track->batch_mask == (1u << batch->idx);
++   }
++   fd_screen_unlock(ctx->screen);
++   return eligible;
++}
++#endif
++
+ template <chip CHIP>
+ static bool
+ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+@@ -1410,13 +1449,41 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+    fd6_validate_format(ctx, src, info->src.format);
+    fd6_validate_format(ctx, dst, info->dst.format);
+
+-   batch = fd_bc_alloc_batch(ctx, true);
++#ifdef FD_WDDM
++   int64_t start = fd_wddm_trace_begin();
++   bool upload = can_batch_upload(ctx, src, dst, info);
++   if (upload) {
++      batch = NULL;
++      if (ctx->batch_nondraw)
++         fd_batch_reference(&batch, ctx->batch_nondraw);
++      else
++         batch = fd_context_batch_nondraw(ctx);
++      batch->upload_copies++;
++      /* A following CPU map must see an overlapping queued write, even
++       * if no CPU transfer has ever initialized this destination. */
++      util_range_add(&dst->b.b, &dst->valid_buffer_range, info->dst.box.x,
++                     (unsigned)info->dst.box.x + info->dst.box.width);
++   } else
++#endif
++      batch = fd_bc_alloc_batch(ctx, true);
+
+    fd_screen_lock(ctx->screen);
+
     fd_batch_resource_read(batch, src);
     fd_batch_resource_write(batch, dst);
 
 +#ifdef FD_WDDM
-+   /* This fresh nondraw batch emits exactly one RGBA blit. Only certify
++   /* Scanout always gets a fresh batch with one RGBA blit. Only certify
 +    * its initialized, single-plane scanout source. Keep aliases, metadata
 +    * initialization and all general rendering on the conservative path. */
 +   if ((src->b.b.bind & PIPE_BIND_SCANOUT) && src->layout.ubwc &&
@@ -899,6 +1066,25 @@ index 0ef43d9..7462332 100644
     fd_screen_unlock(ctx->screen);
 
     assert(!batch->flushed);
+@@ -1458,7 +1525,17 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+                           FD6_FLUSH_CACHE |
+                           FD6_WAIT_FOR_IDLE);
+
+-   fd_batch_flush(batch);
++#ifdef FD_WDDM
++   /* Keep each copy's setup and cache barriers. Only amortize batch
++    * restore, finalization, ring allocation and fence emission. */
++   if (start)
++      fd_wddm_trace_end(src->b.b.target == PIPE_BUFFER ? FD_WDDM_BUFFER_BLIT :
++                        FD_WDDM_TEXTURE_BLIT, start);
++   if (upload && batch->upload_copies < 16)
++      fd_batch_check_size(batch);
++   else
++#endif
++      fd_batch_flush(batch);
+    fd_batch_reference(&batch, NULL);
+
+    /* Acc query state will have been dirtied by our fd_batch_update_queries, so
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_context.h b/src/gallium/drivers/freedreno/a6xx/fd6_context.h
 index e27d81a..ec4209b 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_context.h
@@ -1022,11 +1208,53 @@ index aa8bf9a..236b9e3 100644
     struct fd_batch_history *history = get_history(at, batch);
     if (!history)
        return fallback_use_bypass(batch);
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
+index 0c3c39e..5b4bf4b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -530,6 +530,9 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
+     */
+    rsc->valid = true;
+
++#ifdef FD_WDDM
++   rsc->gpu_written = true;
++#endif
+    rsc->track->executed_barriers = 0;
+
+    if (track->write_batch == batch)
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+index 994b60c..4402515 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -109,6 +109,9 @@ struct fd_batch {
+     */
+    BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;
+
++#ifdef FD_WDDM
++   uint8_t upload_copies; /* Dedicated, bounded run of buffer blits. */
++#endif
+    /* is this a non-draw batch (ie compute/blit which has no pfb state)? */
+    bool nondraw : 1;
+    bool needs_flush : 1;
 diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
-index e642299..2569a39 100644
+index e642299..3528395 100644
 --- a/src/gallium/drivers/freedreno/freedreno_context.c
 +++ b/src/gallium/drivers/freedreno/freedreno_context.c
-@@ -118,6 +118,18 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
+@@ -31,6 +31,13 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
+    struct pipe_fence_handle *fence = NULL;
+    struct fd_batch *batch = fd_bc_last_batch(ctx);
+
++#ifdef FD_WDDM
++   /* A TC wrapper is never the owner of a deferred FD batch. Complete
++    * recording here while tc_flush has driver access, even for GL sync. */
++   if (ctx->tc)
++      flags &= ~PIPE_FLUSH_DEFERRED;
++#endif
++
+    DBG("%p: %p: flush: flags=%x, fencep=%p", ctx, batch, flags, fencep);
+
+    if (fencep && !batch) {
+@@ -118,6 +125,20 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
     fd_bc_dump(ctx, "%p: remaining:\n", ctx);
 
  out:
@@ -1038,14 +1266,59 @@ index e642299..2569a39 100644
 +   if (fence && !(flags & PIPE_FLUSH_DEFERRED)) {
 +      if (fence->batch)
 +         fd_batch_flush(fence->batch);
-+      if (fencep && fence->fence)
-+         fd_fence_flush(fence->fence);
++      /* Detach this merge group before handoff. The presenter or GL
++       * client waits for submit completion in fd_pipe_wait_timeout(). */
++      if (fencep && fence->fence && !fd_fence_submitted(fence->fence))
++         fd_fence_sp_kick(fence->fence);
 +   }
 +#endif
     if (fencep)
        fd_pipe_fence_ref(fencep, fence);
 
-@@ -691,9 +703,11 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
+@@ -275,6 +296,18 @@ fd_cs_trace_end(struct u_trace_context *utctx, void *cs, const char *fmt, ...)
+    va_end(args);
+ }
+
++/* Copy runs occupy the nondraw slot only until the next batch switch.
++ * Flush before compute can inherit the slot or a draw can drop its ref.
++ */
++static inline void
++finish_uploads(struct fd_context *ctx) assert_dt
++{
++#ifdef FD_WDDM
++   if (ctx->batch_nondraw && ctx->batch_nondraw->upload_copies)
++      fd_batch_flush(ctx->batch_nondraw);
++#endif
++}
++
+ /**
+  * If we have a pending fence_server_sync() (GPU side sync), flush now.
+  * The alternative to try to track this with batch dependencies gets
+@@ -285,6 +318,7 @@ fd_cs_trace_end(struct u_trace_context *utctx, void *cs, const char *fmt, ...)
+ void
+ fd_context_switch_from(struct fd_context *ctx)
+ {
++   finish_uploads(ctx);
+    if (ctx->batch && (ctx->batch->in_fence_fd != -1))
+       fd_batch_flush(ctx->batch);
+ }
+@@ -337,6 +371,7 @@ fd_context_batch_draw(struct fd_context *ctx)
+
+    tc_assert_driver_thread(ctx->tc);
+
++   finish_uploads(ctx);
+    if (ctx->batch_nondraw) {
+       fd_batch_reference(&ctx->batch_nondraw, NULL);
+       fd_context_all_dirty(ctx);
+@@ -365,6 +400,7 @@ fd_context_batch_nondraw(struct fd_context *ctx)
+
+    tc_assert_driver_thread(ctx->tc);
+
++   finish_uploads(ctx);
+    fd_batch_reference(&batch, ctx->batch_nondraw);
+
+    if (unlikely(!batch)) {
+@@ -691,9 +727,11 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
     pctx->emit_string_marker = fd_emit_string_marker;
     pctx->set_debug_callback = fd_set_debug_callback;
     pctx->get_device_reset_status = fd_get_device_reset_status;
@@ -1057,24 +1330,31 @@ index e642299..2569a39 100644
     pctx->texture_barrier = fd_texture_barrier;
     pctx->memory_barrier = fd_memory_barrier;
  
-@@ -752,6 +766,9 @@ fail:
+@@ -752,6 +790,10 @@ fail:
  struct pipe_context *
  fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
  {
 +#ifdef FD_WDDM
-+   return pctx;
-+#else
++   if ((flags & FD_CONTEXT_FLAG_AUX) || !debug_get_bool_option("A740_FD_TC", false))
++      return pctx;
++#endif
     struct fd_context *ctx = fd_context(pctx);
  
     if (!(flags & PIPE_CONTEXT_PREFER_THREADED))
-@@ -779,4 +796,5 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
-    }
- 
-    return tc;
+@@ -765,7 +807,11 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
+       pctx, &ctx->screen->transfer_pool,
+       fd_replace_buffer_storage,
+       &(struct threaded_context_options){
++         /* WGL needs a fully recorded fence, never a TC token. Without
++          * create_fence, tc_flush synchronizes recording before calling FD. */
++#ifndef FD_WDDM
+          .create_fence = fd_pipe_fence_create_unflushed,
 +#endif
- }
+          .is_resource_busy = fd_resource_busy,
+          .unsynchronized_get_device_reset_status = true,
+          .unsynchronized_create_fence_fd = true,
 diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
-index b0638e1..53ab370 100644
+index b0638e1..e01a98d 100644
 --- a/src/gallium/drivers/freedreno/freedreno_fence.c
 +++ b/src/gallium/drivers/freedreno/freedreno_fence.c
 @@ -6,6 +6,10 @@
@@ -1093,7 +1373,7 @@ index b0638e1..53ab370 100644
     in_dt
  {
 +#ifdef FD_WDDM
-+   /* No TC, sync_file or imported semaphore fences here. A GL sync and
++   /* No TC tokens, sync_file or imported semaphore fences here. A GL sync and
 +    * the presenter can share this handle. Never mutate fence->flushed
 +    * from either waiter or run context callbacks on the presenter.
 +    */
@@ -1155,7 +1435,7 @@ index b0638e1..53ab370 100644
 +      fd_wddm_trace_end(FD_WDDM_CLIENT, start);
 +   if (ret && (ret != -ETIMEDOUT ||
 +               (timeout && debug_get_bool_option("A740_FD_TRACE_WAITS", false)))) {
-+      if (!p_atomic_read(&fence->fence->submit_done)) {
++      if (!fd_fence_submitted(fence->fence)) {
 +         mesa_loge("FD740 submit pending ns=%llu status=%d", (unsigned long long)timeout, ret);
 +         return false;
 +      }
@@ -1169,7 +1449,7 @@ index b0638e1..53ab370 100644
  
  /* ctx may be NULL for fences created from the screen.  Such a fence holds a
 diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
-index accf366..ca8a121 100644
+index accf366..45d12eb 100644
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.c
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
 @@ -731,6 +731,10 @@ flush_ring(struct fd_batch *batch)
@@ -1178,7 +1458,7 @@ index accf366..ca8a121 100644
        fence = fd_fence_new(batch->ctx->pipe, use_fence_fd);
 +#ifdef FD_WDDM
 +      /* NOHW is the only locally completed submit. */
-+      p_atomic_set(&fence->submit_done, 1);
++      __atomic_store_n(&fence->submit_done, 1, __ATOMIC_RELEASE);
 +#endif
     } else {
        fence = fd_submit_flush(batch->submit, batch->in_fence_fd, use_fence_fd);
@@ -1216,10 +1496,10 @@ index accf366..ca8a121 100644
 
     u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
-index baf584c..35fdb63 100644
+index baf584c..b3209d9 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
-@@ -356,6 +356,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+@@ -356,9 +356,17 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
     struct fd_batch *batch;
     bool fallback = false;
  
@@ -1230,7 +1510,25 @@ index baf584c..35fdb63 100644
     if (prsc->next)
        return false;
  
-@@ -728,6 +732,13 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
++#ifdef FD_WDDM
++   int64_t start = prsc->target == PIPE_BUFFER ? fd_wddm_trace_begin() : 0;
++#endif
++
+    /* Flush any pending batches writing the resource before we go mucking around
+     * in its insides.  The blit would immediately cause the batch to be flushed,
+     * anyway.
+@@ -535,6 +543,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+    ctx->in_shadow = false;
+
+    pipe_resource_reference(&pshadow, NULL);
++#ifdef FD_WDDM
++   if (start)
++      fd_wddm_trace_end(FD_WDDM_SHADOW, start);
++#endif
+
+    return true;
+ }
+@@ -728,6 +740,13 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
 
     assert(trans->b.staging == NULL); /* for threaded context only */
 
@@ -1244,7 +1542,7 @@ index baf584c..35fdb63 100644
     /* Don't use pool_transfers_unsync. We are always in the driver
      * thread. Freeing an object into a different pool is allowed.
      */
-@@ -737,6 +748,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+@@ -737,6 +756,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
  static void
  invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
  {
@@ -1256,7 +1554,7 @@ index baf584c..35fdb63 100644
     bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
     unsigned op = translate_usage(usage);
  
-@@ -869,6 +885,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -869,6 +893,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
                       prsc, level, usage, box->width, box->height, box->x, box->y);
     }
  
@@ -1267,7 +1565,7 @@ index baf584c..35fdb63 100644
     if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
        invalidate_resource(rsc, usage);
     } else {
-@@ -1018,6 +1038,32 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -1018,6 +1046,32 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
        return NULL;
     }
 
@@ -1300,7 +1598,7 @@ index baf584c..35fdb63 100644
     if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) {
        ptrans = slab_zalloc(&ctx->transfer_pool_unsync);
     } else {
-@@ -1500,7 +1546,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
+@@ -1500,7 +1554,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
        assert(handle.type == WINSYS_HANDLE_TYPE_FD);
        rsc = fd_resource(pscreen->resource_from_handle(
           pscreen, tmpl, &handle, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE));
@@ -1309,7 +1607,21 @@ index baf584c..35fdb63 100644
        if (!rsc)
           return NULL;
  
-@@ -1889,10 +1935,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
+@@ -1673,7 +1727,13 @@ fd_invalidate_resource(struct pipe_context *pctx,
+    if (prsc->target == PIPE_BUFFER) {
+       /* Handle the glInvalidateBufferData() case:
+        */
++#ifdef FD_WDDM
++      int64_t start = fd_wddm_trace_begin();
++#endif
+       invalidate_resource(rsc, PIPE_MAP_READ | PIPE_MAP_WRITE);
++#ifdef FD_WDDM
++      fd_wddm_trace_end(FD_WDDM_INVALIDATE, start);
++#endif
+    } else if (rsc->track->write_batch) {
+       /* Handle the glInvalidateFramebuffer() case, telling us that
+        * we can skip resolve.
+@@ -1889,10 +1949,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
     if (!screen->layout_resource_for_handle)
        screen->layout_resource_for_handle = fd_layout_resource_for_handle;
  
@@ -1322,7 +1634,61 @@ index baf584c..35fdb63 100644
  }
  
  static void
-@@ -1919,3 +1967,90 @@ fd_resource_context_init(struct pipe_context *pctx)
+@@ -1903,6 +1965,41 @@ fd_blit_pipe(struct pipe_context *pctx,
+    fd_blit(pctx, blit_info);
+ }
+
++#ifdef FD_WDDM
++DEBUG_GET_ONCE_BOOL_OPTION(fd_stream_compare, "A740_FD_STREAM_COMPARE", true)
++
++static void
++fd_buffer_subdata(struct pipe_context *pctx, struct pipe_resource *prsc,
++                  unsigned usage, unsigned offset, unsigned size, const void *data)
++   in_dt
++{
++   struct fd_resource *rsc = fd_resource(prsc);
++
++   /* A partial discard between draws can shadow the entire VBO and
++    * copy both surviving spans on the CPU. Check small updates against
++    * the existing mapping if the GPU has never written the buffer.
++    * Bind flags alone cannot prove this: GL can rebind a VBO as an SSBO.
++    */
++   if (!usage && prsc->target == PIPE_BUFFER && prsc->usage == PIPE_USAGE_STREAM &&
++       prsc->bind == PIPE_BIND_VERTEX_BUFFER && !prsc->flags &&
++       size && size <= 8192 && size <= prsc->width0 / 4 &&
++       offset <= prsc->width0 - size && rsc->valid && !rsc->b.is_shared &&
++       !rsc->gpu_written && rsc->bo && rsc->bo->map &&
++       !(rsc->bo->alloc_flags & (FD_BO_SHARED | FD_BO_NOMAP)) &&
++       offset >= rsc->valid_buffer_range.start &&
++       offset + size <= rsc->valid_buffer_range.end &&
++       debug_get_option_fd_stream_compare()) {
++      int64_t start = fd_wddm_trace_begin();
++      if (!memcmp((const uint8_t *)rsc->bo->map + offset, data, size)) {
++         fd_wddm_trace_end(FD_WDDM_UNCHANGED, start);
++         return;
++      }
++   }
++
++   u_default_buffer_subdata(pctx, prsc, usage, offset, size, data);
++}
++#endif
++
+ void
+ fd_resource_context_init(struct pipe_context *pctx)
+ {
+@@ -1911,7 +2008,11 @@ fd_resource_context_init(struct pipe_context *pctx)
+    pctx->transfer_flush_region = u_transfer_helper_transfer_flush_region;
+    pctx->buffer_unmap = u_transfer_helper_transfer_unmap;
+    pctx->texture_unmap = u_transfer_helper_transfer_unmap;
++#ifdef FD_WDDM
++   pctx->buffer_subdata = fd_buffer_subdata;
++#else
+    pctx->buffer_subdata = u_default_buffer_subdata;
++#endif
+    pctx->texture_subdata = u_default_texture_subdata;
+    pctx->resource_copy_region = fd_resource_copy_region;
+    pctx->blit = fd_blit_pipe;
+@@ -1919,3 +2020,90 @@ fd_resource_context_init(struct pipe_context *pctx)
     pctx->invalidate_resource = fd_invalidate_resource;
     pctx->get_sample_position = u_default_get_sample_position;
  }
@@ -1414,7 +1780,7 @@ index baf584c..35fdb63 100644
 +}
 +#endif
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
-index d3ad635..1379c33 100644
+index d3ad635..5e0d151 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.h
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.h
 @@ -100,6 +100,12 @@ fd_resource_tracking_reference(struct fd_resource_tracking **ptr,
@@ -1430,7 +1796,17 @@ index d3ad635..1379c33 100644
  /**
   * A resource (any buffer/texture/image/etc)
   */
-@@ -147,7 +153,7 @@ struct fd_resource {
+@@ -113,6 +119,9 @@ struct fd_resource {
+    /* buffer range that has been initialized */
+    struct util_range valid_buffer_range;
+    bool valid;
++#ifdef FD_WDDM
++   bool gpu_written; /* Sticky across renames. Submitted writers outlive write_batch. */
++#endif
+    struct renderonly_scanout *scanout;
+
+    /* reference to the resource holding stencil data for a z32_s8 texture */
+@@ -147,7 +156,7 @@ struct fd_resource {
     /* LRZ */
     struct fdl_lrz_layout lrz_layout;
     bool lrz_valid : 1;
@@ -1586,6 +1962,41 @@ index bf1b3dd..b8a4545 100644
  
     pscreen->get_device_uuid = fd_screen_get_device_uuid;
     pscreen->get_driver_uuid = fd_screen_get_driver_uuid;
+diff --git a/src/gallium/frontends/wgl/stw_context.c b/src/gallium/frontends/wgl/stw_context.c
+index ecd2fb5..5693ce7 100644
+--- a/src/gallium/frontends/wgl/stw_context.c
++++ b/src/gallium/frontends/wgl/stw_context.c
+@@ -39,6 +39,7 @@
+ #include "pipe/p_state.h"
+ #include "util/compiler.h"
+ #include "util/u_memory.h"
++#include "util/u_debug.h"
+ #include "util/u_atomic.h"
+ #include "hud/hud_context.h"
+
+@@ -289,6 +290,13 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
+       goto no_st_ctx;
+    }
+
++   bool use_tc = false;
++#ifdef GALLIUM_FREEDRENO
++   use_tc = debug_get_bool_option("A740_FD_TC", false) &&
++            debug_get_bool_option("GALLIUM_THREAD", true);
++   if (use_tc)
++      attribs.context_flags |= PIPE_CONTEXT_PREFER_THREADED;
++#endif
+    attribs.options = stw_dev->st_options;
+
+    ctx->st = st_api_create_context(
+@@ -304,7 +312,7 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
+    }
+
+    /* Do this last. */
+-   if (u_driconf_glthread_enabled(&stw_dev->option_cache))
++   if (!use_tc && u_driconf_glthread_enabled(&stw_dev->option_cache))
+       _mesa_glthread_init(ctx->st->ctx);
+
+    return ctx;
 diff --git a/src/gallium/frontends/wgl/stw_ext_swapinterval.c b/src/gallium/frontends/wgl/stw_ext_swapinterval.c
 index 53c8f94..10513d3 100644
 --- a/src/gallium/frontends/wgl/stw_ext_swapinterval.c

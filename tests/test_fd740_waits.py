@@ -22,7 +22,7 @@ def main():
     fd = args.mesa / "src/gallium/drivers/freedreno"
     shim = drm / "wddm/fd_wddm.c"
     msm = args.kmd / "src/msm.c"
-    context = (fd / "freedreno_context.c").read_text().split("\nout:\n", 1)[1]
+    context = (fd / "freedreno_context.c").read_text()
     inline_bos = next(line for line in (drm / "freedreno_ringbuffer_sp.h").read_text().splitlines()
                       if "struct fd_bo *inline_bos[" in line)
     source = PRELUDE.replace("/* inline BO storage */", inline_bos)
@@ -32,6 +32,7 @@ def main():
     source += function(msm, "static ULONG SyncobjTimeoutMs(")
     source += function(shim, "static int\nsyncobj_wait_ioctl(")
     source += function(drm / "freedreno_drmif.h", "static inline bool\nfd_fence_after(")
+    source += function(drm / "freedreno_drmif.h", "static inline bool\nfd_fence_submitted(")
     source += function(drm / "freedreno_ringbuffer_sp.c", "void\nfd_fence_sp_kick(")
     source += function(drm / "freedreno_pipe.c", "void\nfd_fence_flush(")
     source += function(drm / "freedreno_pipe.c", "int\nfd_pipe_wait_timeout(")
@@ -42,6 +43,16 @@ def main():
     source += function(fd / "freedreno_fence.c", "bool\nfd_pipe_fence_finish(")
     source += function(drm / "freedreno_ringbuffer_sp.c", "static unsigned\nappend_submit_bo(")
     ring = (drm / "freedreno_ringbuffer_sp.c").read_text()
+    device = (drm / "freedreno_device.c").read_text()
+    start = device.index('   if (debug_get_bool_option("A740_FD_THREADED_SUBMIT"')
+    source += "static void init_queue(struct fd_device *dev) {\n"
+    source += device[start:device.index("#endif", start)] + "}\n"
+    source += function(drm / "freedreno_device.c", "void\nfd_device_purge(")
+    destroy = device[device.index("\nfd_device_del(struct fd_device *dev)"):]
+    assert destroy.index("util_queue_destroy") < destroy.index("fd_bo_heap_destroy") < destroy.index("fd_wddm_close")
+    start = ring.index("   fd_submit->out_fence->submit_error = ret;")
+    source += "static void complete(struct fd_submit_sp *fd_submit, int ret) {\n"
+    source += ring[start:ring.index("   if (ret)", start)] + "}\n"
     source += ring[ring.index("static unsigned merge_bo_budget"):ring.index("static bool\nshould_defer(")]
     source += function(drm / "freedreno_ringbuffer_sp.c", "static bool\nshould_defer(")
     source += BO_STUBS + function(drm / "freedreno_bo.c", "static int\nbo_sync(")
@@ -60,12 +71,28 @@ static bool prepare(struct fd_submit_sp *fd_submit, struct fd_fence *out_fence) 
     source += """
 static void accumulate(struct fd_submit_sp *current, const struct fd_submit_sp *tail) {
 """ + ring[start:ring.index("   /* Having an in fence", start)] + "}\n"
+    source += TC_STUBS + function(fd / "freedreno_context.c", "struct pipe_context *\nfd_context_init_tc(")
+    wgl = (args.mesa / "src/gallium/frontends/wgl/stw_context.c").read_text()
+    assert "if (!use_tc && u_driconf_glthread_enabled(" in wgl
+    source += "#define GALLIUM_FREEDRENO 1\nstatic unsigned wgl_flags(void) {\n"
+    source += "   struct { unsigned context_flags; } attribs = {0};\n"
+    source += wgl[wgl.index("   bool use_tc ="):wgl.index("   attribs.options =")]
+    source += "   return attribs.context_flags;\n}\n"
+    tc = (args.mesa / "src/gallium/auxiliary/util/u_threaded_context.c").read_text()
+    start = tc.index("   void *ret = pipe->buffer_map(pipe, tres->latest")
+    start = tc.index("\n   if (ret)", start)
+    source += "static void finish_map(void *ret, struct transfer **transfer, struct resource *tres) {"
+    source += tc[start:tc.index("   if (!(usage", start)] + "}\n"
+    source += "static unsigned flush_flags(struct fd_context *ctx, unsigned flags) {\n"
+    start = context.index("   if (ctx->tc)")
+    source += context[start:context.index("#endif", start)] + "   return flags;\n}\n"
     source += "static void publish(struct pipe_fence_handle *fence, unsigned flags, int fencep) {\n"
-    source += context.split("   if (fencep)\n", 1)[0] + "}\n" + TESTS
+    source += context.split("\nout:\n", 1)[1].split("   if (fencep)\n", 1)[0] + "}\n" + TESTS
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "waits"
-        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Werror", "-pthread",
-                        "-O2", "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        "-pthread", "-O1", "-fsanitize=address,undefined", "-x", "c", "-", "-o", exe],
+                       input=source, text=True, check=True)
         for value, expected in [(None, 160), ("1", 32), ("64", 64), ("240", 240),
                                 ("999", 512), ("-1", 32), ("42x", 160)]:
             env = os.environ.copy()
@@ -127,12 +154,31 @@ static int drmIoctl(int fd, unsigned long request, void *args) {
 #define MESA_TRACE_FUNC()
 #define MESA_TRACE_SCOPE(x)
 #define mesa_loge(...) ((void)0)
-#define debug_get_bool_option(x,y) (y)
+static bool enable_queue = true, init_failure, enable_tc, gallium_thread = true;
+static bool debug_get_bool_option(const char *option, bool def) {
+   if (!strcmp(option, "GALLIUM_THREAD")) { assert(def); return gallium_thread; }
+   if (!strcmp(option, "A740_FD_TC")) { assert(!def); return enable_tc; }
+   if (!strcmp(option, "A740_FD_THREADED_SUBMIT")) { assert(def); return enable_queue; }
+   return def;
+}
+#define ERROR_MSG(...) ((void)0)
 #define p_atomic_read(x) __atomic_load_n(x, __ATOMIC_ACQUIRE)
 #define simple_mtx_lock(p) assert(!(*(p))++)
 #define simple_mtx_unlock(p) assert(--(*(p)) == 0)
 struct util_queue_fence { int unused; };
-struct fd_device { struct fd_fence *deferred_submits_fence; int submit_lock, deferred_cmds; };
+struct fd_device {
+   struct fd_fence *deferred_submits_fence;
+   int submit_lock, deferred_cmds, submit_queue, bo_cache, ring_cache;
+};
+static bool util_queue_init(int *q, const char *name, int n, int workers, int flags, void *data) {
+   assert(!strcmp(name, "sq") && n == 8 && workers == 1 && !flags && !data);
+   *q = 1;
+   return !init_failure;
+}
+static int drained;
+#define fd_device_threaded_submit(dev) ((dev)->submit_queue)
+static void util_queue_finish(int *q) { assert(*q); drained++; }
+static void fd_bo_cache_cleanup(int *cache, int age) { assert(drained && !age); (*cache)++; }
 struct fd_fence {
    struct fd_pipe *pipe;
    struct util_queue_fence ready;
@@ -141,7 +187,12 @@ struct fd_fence {
 };
 struct pipe_context { int unused; };
 struct pipe_screen;
-struct fd_context { struct pipe_context base; };
+struct fd_screen { int transfer_pool; };
+struct fd_context {
+   struct pipe_context base;
+   struct fd_screen *screen;
+   struct threaded_context *tc;
+};
 struct fd_batch { struct fd_context *ctx; struct pipe_fence_handle *owner; };
 struct pipe_fence_handle {
    struct fd_batch *batch;
@@ -156,18 +207,29 @@ struct fd_pipe { struct fd_device *dev; struct control *control; struct funcs *f
 static int submitted, waited, recorded;
 static uint64_t budget;
 static int64_t os_time_get_nano(void) { return ticks * 100; }
-static void util_queue_fence_wait(struct util_queue_fence *f) { (void)f; assert(false); }
+static bool delayed;
+static pthread_t worker;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static void util_queue_fence_wait(struct util_queue_fence *f) {
+   assert(f && delayed);
+   assert(!pthread_mutex_unlock(&gate));
+   assert(!pthread_join(worker, NULL));
+}
 static bool util_queue_fence_wait_timeout(struct util_queue_fence *f, int64_t deadline) {
-   (void)f; (void)deadline;
-   return false;
+   assert(delayed && deadline > os_time_get_nano());
+   if (deadline - os_time_get_nano() < 500) return false;
+   ticks += 5;
+   util_queue_fence_wait(f);
+   return true;
 }
 static void flush_deferred_submits(struct fd_device *dev) {
    assert(dev->submit_lock);
    struct fd_fence *f = dev->deferred_submits_fence;
    dev->deferred_submits_fence = NULL;
+   submitted++;
+   if (delayed) return;
    f->kfence = 41;
    f->submit_done = 1;
-   submitted++;
 }
 static void fd_batch_flush(struct fd_batch *b) {
    b->owner->batch = NULL;
@@ -184,6 +246,7 @@ struct fd_bo { unsigned nr_fences; struct fd_fence **fences; unsigned alloc_flag
 struct fd_submit { struct fd_pipe *pipe; unsigned fence; };
 struct fd_submit_sp {
    struct fd_submit base;
+   struct fd_fence *out_fence;
    /* inline BO storage */
    struct fd_bo **bos;
    unsigned nr_bos, batch_bos, merge_bos;
@@ -215,7 +278,104 @@ static int fd_fence_wait(struct fd_fence *f) {
 }
 """
 
+TC_STUBS = r"""
+struct transfer { int *valid_buffer_range; bool cpu_storage_mapped; };
+struct resource { int valid_buffer_range; };
+#define threaded_transfer(t) (t)
+enum { PIPE_CONTEXT_PREFER_THREADED = 1, PIPE_CONTEXT_COMPUTE_ONLY = 2, FD_CONTEXT_FLAG_AUX = 4 };
+struct threaded_context { struct pipe_context base; int bytes_mapped_limit, bytes_replaced_limit; };
+struct threaded_context_options {
+   bool create_fence, is_resource_busy, unsynchronized_get_device_reset_status, unsynchronized_create_fence_fd;
+};
+#define fd_context(p) ((struct fd_context *)(p))
+#define fd_resource_busy true
+#define fd_replace_buffer_storage true
+#define threaded_context_init_bytes_mapped_limit(t,n) ((t)->bytes_mapped_limit = (n))
+static struct pipe_context *threaded_context_create(struct pipe_context *p, int *pool, bool replace,
+      const struct threaded_context_options *options, struct threaded_context **out) {
+   static struct threaded_context wrapper;
+   assert(p && pool && replace && options->is_resource_busy && !options->create_fence);
+   *out = &wrapper;
+   return &wrapper.base;
+}
+"""
+
 TESTS = r"""
+static void *submit_job(void *arg) {
+   struct fd_submit_sp *s = arg;
+   assert(!pthread_mutex_lock(&gate));
+   s->out_fence->kfence = 41;
+   complete(s, s->build_error);
+   assert(!pthread_mutex_unlock(&gate));
+   return NULL;
+}
+
+static void test_queue(void) {
+   struct fd_device dev = {0};
+   enable_queue = false;
+   init_queue(&dev);
+   assert(!dev.submit_queue);
+   enable_queue = init_failure = true;
+   init_queue(&dev);
+   assert(!dev.submit_queue);
+   init_failure = false;
+   init_queue(&dev);
+   assert(dev.submit_queue);
+   fd_device_purge(&dev);
+   assert(drained == 1 && dev.bo_cache && dev.ring_cache);
+
+   struct control gpu = {0};
+   struct funcs ops = { wait_gpu };
+   struct fd_pipe pipe = { &dev, &gpu, &ops };
+   struct fd_fence f = { .pipe = &pipe, .ufence = 3 }, next = { .pipe = &pipe };
+   struct pipe_fence_handle handle = { .fence = &f, .pipe = &pipe };
+   struct fd_submit_sp job = { .out_fence = &f };
+   delayed = true;
+   dev.deferred_submits_fence = &f;
+   publish(&handle, 0, 1);
+   assert(!dev.deferred_submits_fence && !fd_fence_submitted(&f));
+   dev.deferred_submits_fence = &next;
+   assert(fd_pipe_wait_timeout(&pipe, &f, 0) == -ETIMEDOUT);
+   assert(fd_pipe_wait_timeout(&pipe, &f, 200) == -ETIMEDOUT);
+   assert(dev.deferred_submits_fence == &next && !waited);
+   assert(!pthread_mutex_lock(&gate));
+   assert(!pthread_create(&worker, NULL, submit_job, &job));
+   assert(fd_pipe_fence_finish(NULL, NULL, &handle, 1500));
+   assert(budget == 1000);
+   assert(waited == 1 && dev.deferred_submits_fence == &next);
+   gpu.fence = next.ufence = 4;
+   job.out_fence = &next;
+   job.build_error = -EIO;
+   fd_fence_sp_kick(&next);
+   assert(!pthread_mutex_lock(&gate));
+   assert(!pthread_create(&worker, NULL, submit_job, &job));
+   assert(fd_pipe_wait_timeout(&pipe, &next, UINT64_MAX) == -EIO);
+}
+
+static void test_tc(void) {
+   struct resource r = {0};
+   struct transfer map = {NULL, true}, *transfer = &map;
+   finish_map(NULL, NULL, &r);
+   finish_map(&map, &transfer, &r);
+   assert(map.valid_buffer_range == &r.valid_buffer_range && !map.cpu_storage_mapped);
+   struct fd_screen screen = {0};
+   struct fd_context ctx = { .screen = &screen };
+   unsigned flags = PIPE_CONTEXT_PREFER_THREADED;
+   assert(!wgl_flags());
+   assert(fd_context_init_tc(&ctx.base, flags) == &ctx.base);
+   assert(flush_flags(&ctx, PIPE_FLUSH_DEFERRED) == PIPE_FLUSH_DEFERRED);
+   enable_tc = true;
+   gallium_thread = false;
+   assert(!wgl_flags());
+   gallium_thread = true;
+   assert(wgl_flags() == flags);
+   assert(fd_context_init_tc(&ctx.base, 0) == &ctx.base);
+   assert(fd_context_init_tc(&ctx.base, flags | FD_CONTEXT_FLAG_AUX) == &ctx.base);
+   assert(fd_context_init_tc(&ctx.base, flags | PIPE_CONTEXT_COMPUTE_ONLY) == &ctx.base);
+   assert(fd_context_init_tc(&ctx.base, flags) != &ctx.base && ctx.tc);
+   assert(flush_flags(&ctx, PIPE_FLUSH_DEFERRED | 8) == 8);
+}
+
 static void *present(void *arg) {
    for (unsigned i = 0; i < 10000; i++)
       assert(fd_pipe_fence_finish(NULL, NULL, arg, UINT64_MAX));
@@ -336,6 +496,9 @@ int main(int argc, char **argv) {
    assert(submit.build_error == -E2BIG && n == FD_WDDM_MAX_BOS);
    for (unsigned i = 0; i < n; i++) assert(bos[i] == &bo);
    free(bos);
+   waited = failure = 0;
+   test_queue();
+   test_tc();
    puts("FD740 deferred handoff, polling, errors, rollover, BOs and KMD deadlines passed");
 }
 """

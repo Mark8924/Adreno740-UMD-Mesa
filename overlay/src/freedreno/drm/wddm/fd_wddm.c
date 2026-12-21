@@ -1711,6 +1711,7 @@ esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
          "full", "producer", "present", "tearing", "telem", "flush",
          "gmem", "sysmem", "nondraw", "ubwc0", "scanout0",
          "glthread", "client", "acquire", "tu_submit", "retry",
+         "unchanged", "shadow", "invalidate", "buf_blit", "tex_blit",
       };
       _Static_assert(sizeof(names) / sizeof(names[0]) == FD_WDDM_STAGE_COUNT, "stage names");
       LARGE_INTEGER freq;
