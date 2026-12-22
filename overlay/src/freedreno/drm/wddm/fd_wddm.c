@@ -1646,8 +1646,8 @@ static SRWLOCK esc_stats_lock = SRWLOCK_INIT;
 
 static unsigned events[FD_EVT_COUNT];
 
-static bool
-esc_enabled(void)
+int
+fd_wddm_trace_enabled(void)
 {
    int enabled = __atomic_load_n(&esc_log, __ATOMIC_RELAXED);
    if (enabled < 0) {
@@ -1661,15 +1661,26 @@ esc_enabled(void)
 void
 fd_wddm_count(enum fd_wddm_event event)
 {
-   if (esc_enabled())
+   if (fd_wddm_trace_enabled())
       __atomic_fetch_add(&events[event], 1, __ATOMIC_RELAXED);
+}
+
+/* Called only while tracing. Snapshot the last context polled and
+ * sum completed results across contexts for the reporting window.
+ */
+void
+fd_wddm_autotune(uint32_t fence, unsigned processed, unsigned pending)
+{
+   __atomic_store_n(&events[FD_EVT_AT_FENCE_SEEN], fence, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&events[FD_EVT_AT_PROCESSED], processed, __ATOMIC_RELAXED);
+   __atomic_store_n(&events[FD_EVT_AT_PENDING], pending, __ATOMIC_RELAXED);
 }
 
 int64_t
 fd_wddm_trace_begin(void)
 {
    LARGE_INTEGER t;
-   return esc_enabled() && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
+   return fd_wddm_trace_enabled() && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
 }
 
 static void
@@ -1759,7 +1770,10 @@ esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
          "gm_zclear", "gm_zrestore", "gm_zero",
          "gm_zsmall", "sys_bw_z", "wait_ctx",
          "wait_noctx", "wait_drm",
-         "sys_clear", "sys_clear_zonly", "bw_rej_screen",
+         "sys_clear", "sys_clear_zonly",
+         "at_fence_seen", "at_processed", "at_pending",
+         "at_z_ubwc", "at_z_lrz", "at_z32", "at_z24s8",
+         "bw_rej_screen",
          "bw_rej_msrt", "bw_rej_history", "bw_rej_off",
          "bw_rej_subpass", "bw_rej_cbufs", "bw_rej_color",
          "bw_rej_samples", "bw_rej_layers", "bw_rej_resolve",

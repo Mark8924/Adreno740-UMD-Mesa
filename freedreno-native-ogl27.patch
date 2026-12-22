@@ -1361,7 +1361,7 @@ index e27d81a..ec4209b 100644
        uint32_t val : 8;
     };
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
-index e5ce65a..8f02127 100644
+index e5ce65a..90efb86 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 @@ -79,7 +79,7 @@ static enum a6xx_ztest_mode
@@ -1382,7 +1382,17 @@ index e5ce65a..8f02127 100644
     }
 
     return lrz;
-@@ -246,8 +246,8 @@ build_lrz(struct fd6_emit *emit) assert_dt
+@@ -226,6 +226,9 @@ build_lrz(struct fd6_emit *emit) assert_dt
+    struct fd_context *ctx = emit->ctx;
+    struct fd6_context *fd6_ctx = fd6_context(ctx);
+    struct fd6_lrz_state lrz = compute_lrz_state(emit);
++#ifdef FD_WDDM
++   ctx->batch->lrz_enabled |= lrz.enable;
++#endif
+
+    /* If the LRZ state has not changed, we can skip the emit: */
+    if (!ctx->last.dirty && (fd6_ctx->last.lrz.val == lrz.val))
+@@ -246,8 +249,8 @@ build_lrz(struct fd6_emit *emit) assert_dt
                 .disable_on_wrong_dir = false,  /* a6xx only */
        ))
        .add(A6XX_RB_LRZ_CNTL(.enable = lrz.enable, ))
@@ -1393,7 +1403,7 @@ index e5ce65a..8f02127 100644
 
     return crb;
  }
-@@ -631,6 +631,17 @@ fd6_emit_3d_state(fd_cs &cs, struct fd6_emit *emit)
+@@ -631,6 +634,17 @@ fd6_emit_3d_state(fd_cs &cs, struct fd6_emit *emit)
           fd6_state_take_group(&emit->state, state, FD6_GROUP_PROG_FB_RAST);
           break;
        case FD6_GROUP_BLEND:
@@ -1411,15 +1421,130 @@ index e5ce65a..8f02127 100644
           state = fd6_blend_variant<CHIP>(ctx->blend, pfb->samples, ctx->sample_mask)
                      ->stateobj;
           fd6_state_add_group(&emit->state, state, FD6_GROUP_BLEND);
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.h b/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
+index 52eaf13..bde9098 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
+@@ -265,7 +265,22 @@ template <chip CHIP>
+ static inline void
+ fd6_fence_write(fd_cs &cs, uint32_t val, struct fd_bo *bo, uint32_t offset)
+ {
+-   __event_write<CHIP>(cs, FD_CACHE_CLEAN, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset);
++   if (CHIP >= A7XX) {
++      /* FD_CACHE_CLEAN has no seqno on A7xx. Publish the fence after
++       * ZPASS_DONE using the same timestamp event as Turnip autotune.
++       */
++      fd_pkt7(cs, CP_EVENT_WRITE7, 4)
++         .add(CP_EVENT_WRITE7_0(
++            .event = CACHE_FLUSH_TS,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++            .write_enabled = true,
++         ))
++         .add(EV_DST_RAM_CP_EVENT_WRITE7_1(bo, offset))
++         .add(val);
++   } else {
++      __event_write<CHIP>(cs, FD_CACHE_CLEAN, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset);
++   }
+ }
+
+ template <chip CHIP>
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+index b1a3490..3dd7add 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -867,6 +867,19 @@ check_vsc_overflow(struct fd_context *ctx)
+    }
+ }
+
++static void
++emit_sample_count(fd_cs &cs, struct fd_bo *bo, uint32_t offset, bool end)
++{
++   fd_pkt7(cs, CP_EVENT_WRITE7, 3)
++      .add(CP_EVENT_WRITE7_0(
++         .event = ZPASS_DONE,
++         .write_sample_count = true,
++         .sample_count_end_offset = end,
++         .write_accum_sample_count_diff = end,
++      ))
++      .add(EV_DST_RAM_CP_EVENT_WRITE7_1(bo, offset));
++}
++
+ template <chip CHIP>
+ static void
+ emit_common_init(fd_cs &cs, struct fd_batch *batch)
+@@ -896,14 +909,12 @@ emit_common_init(fd_cs &cs, struct fd_batch *batch)
+          fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_DEPTH);
+       }
+    } else {
+-      fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+-         .add(CP_EVENT_WRITE7_0(
+-            .event = ZPASS_DONE,
+-            .write_sample_count = true,
+-         ))
+-         .add(EV_DST_RAM_CP_EVENT_WRITE7_1(
+-            results_ptr(at, result[result->idx].samples_start)
+-         ));
++      emit_sample_count(cs, results_ptr(at, result[result->idx].samples_start), false);
++      /* As in Turnip, close this pair before any occlusion query pairs
++       * in the draw stream. Firmware cannot handle nested ZPASS_DONE.
++       */
++      if (batch->has_zpass_query)
++         emit_sample_count(cs, results_ptr(at, result[result->idx].samples_start), true);
+    }
+ }
+
+@@ -935,16 +946,10 @@ emit_common_fini(fd_cs &cs, struct fd_batch *batch)
+       fd_pkt4(cs, 1)
+          .add(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+
+-      fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+-         .add(CP_EVENT_WRITE7_0(
+-            .event = ZPASS_DONE,
+-            .write_sample_count = true,
+-            .sample_count_end_offset = true,
+-            .write_accum_sample_count_diff = true,
+-         ))
+-         .add(EV_DST_RAM_CP_EVENT_WRITE7_1(
+-            results_ptr(at, result[result->idx].samples_start)
+-         ));
++      /* Open a matching pair at +16. The real end overwrites it. */
++      if (batch->has_zpass_query)
++         emit_sample_count(cs, results_ptr(at, result[result->idx].samples_end), false);
++      emit_sample_count(cs, results_ptr(at, result[result->idx].samples_start), true);
+    }
+
+    fd6_fence_write<CHIP>(cs, result->fence, results_ptr(at, fence));
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_query.cc b/src/gallium/drivers/freedreno/a6xx/fd6_query.cc
+index bf196aa..402c393 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_query.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_query.cc
+@@ -86,6 +86,7 @@ occlusion_resume(struct fd_acc_query *aq, struct fd_batch *batch)
+          fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_DEPTH);
+       }
+    } else {
++      batch->has_zpass_query = true;
+       fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+          .add(CP_EVENT_WRITE7_0(
+             .event = ZPASS_DONE,
+@@ -158,6 +159,7 @@ occlusion_pause(struct fd_acc_query *aq, struct fd_batch *batch) assert_dt
+          .add(CP_MEM_TO_MEM_SRC_B(query_sample(aq, stop)))
+          .add(CP_MEM_TO_MEM_SRC_C(query_sample(aq, start)));
+    } else {
++      batch->has_zpass_query = true;
+       fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+          .add(CP_EVENT_WRITE7_0(
+             .event = ZPASS_DONE,
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
-index aa8bf9a..3759a75 100644
+index aa8bf9a..6fdf210 100644
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -3,10 +3,21 @@
+@@ -3,10 +3,22 @@
   * SPDX-License-Identifier: MIT
   */
 
 +#include <inttypes.h>
++#include <string.h>
 +
  #include "freedreno_autotune.h"
  #include "freedreno_batch.h"
@@ -1437,7 +1562,50 @@ index aa8bf9a..3759a75 100644
  /**
   * Tracks, for a given batch key (which maps to a FBO/framebuffer state),
   *
-@@ -139,8 +150,16 @@ fallback_use_bypass(struct fd_batch *batch)
+@@ -105,7 +117,10 @@ get_result(struct fd_autotune *at, struct fd_batch_history *history)
+ static void
+ process_results(struct fd_autotune *at)
+ {
+-   uint32_t current_fence = at->results->fence;
++   uint32_t current_fence = __atomic_load_n(&at->results->fence, __ATOMIC_ACQUIRE);
++#ifdef FD_WDDM
++   unsigned processed = 0;
++#endif
+
+    list_for_each_entry_safe (struct fd_batch_result, result,
+                              &at->pending_results, node) {
+@@ -114,6 +129,9 @@ process_results(struct fd_autotune *at)
+
+       struct fd_batch_history *history = result->history;
+
++      /* A7xx writes end at start + 16. The accumulator at +8 can
++       * include earlier uses of this slot, even with the same FBO.
++       */
+       result->samples_passed = at->results->result[result->idx].samples_end -
+                                at->results->result[result->idx].samples_start;
+
+@@ -131,7 +149,20 @@ process_results(struct fd_autotune *at)
+          list_delinit(&old_result->node);
+          ralloc_free(old_result);
+       }
++#ifdef FD_WDDM
++      processed++;
++#endif
++   }
++
++#ifdef FD_WDDM
++   if (fd_wddm_trace_enabled()) {
++      unsigned pending = 0;
++      list_for_each_entry (struct fd_batch_result, result,
++                           &at->pending_results, node)
++         pending++;
++      fd_wddm_autotune(current_fence, processed, pending);
+    }
++#endif
+ }
+
+ static bool
+@@ -139,8 +170,16 @@ fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
 
@@ -1455,13 +1623,13 @@ index aa8bf9a..3759a75 100644
         (batch->num_draws > 5) || (pfb->samples > 1)) {
        return false;
     }
-@@ -148,6 +167,214 @@ fallback_use_bypass(struct fd_batch *batch)
+@@ -148,6 +187,214 @@ fallback_use_bypass(struct fd_batch *batch)
     return true;
  }
 
 +#ifdef FD_WDDM
 +DEBUG_GET_ONCE_BOOL_OPTION(fd_bandwidth, "A740_FD_BANDWIDTH", true)
-+DEBUG_GET_ONCE_BOOL_OPTION(fd_clear_sysmem, "A740_FD_CLEAR_SYSMEM", true)
++DEBUG_GET_ONCE_BOOL_OPTION(fd_clear_sysmem, "A740_FD_CLEAR_SYSMEM", false)
 +
 +/* fd6_emit_sysmem_prep handles LRZ, then emit_sysmem_clears uses the
 + * UBWC-aware A2D destination. Only promote complete, single-plane clears.
@@ -1670,7 +1838,15 @@ index aa8bf9a..3759a75 100644
  /**
   * A magic 8-ball that tells the gmem code whether we should do bypass mode
   * for moar fps.
-@@ -162,24 +389,67 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -157,29 +404,82 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+ {
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+
++   if (!at->results)
++      return fallback_use_bypass(batch);
++
+    process_results(at);
+
     /* Only enable on gen's that opt-in (and actually have sample-passed
      * collection wired up:
      */
@@ -1698,18 +1874,25 @@ index aa8bf9a..3759a75 100644
 +#endif
           return fallback_use_bypass(batch);
 +      }
-+   }
-+
+    }
+
 +#ifdef FD_WDDM
 +   /* Skip ZPASS collection for a known clear, keeping it out of the
 +    * five-result draw history. Leave other cases to the normal tuner. */
 +   if (!batch->num_draws && (batch->cleared & PIPE_CLEAR_DEPTH) &&
-+       batch->ctx->screen->gen == 7 && debug_get_option_fd_clear_sysmem()) {
-+      batch->bypass_event = clear_decision(batch);
-+      if (batch->bypass_event == FD_EVT_SYS_CLEAR)
-+         return true;
-    }
-
++       batch->ctx->screen->gen == 7) {
++      if (debug_get_option_fd_clear_sysmem()) {
++         batch->bypass_event = clear_decision(batch);
++         if (batch->bypass_event == FD_EVT_SYS_CLEAR)
++            return true;
++      } else if (!(batch->cleared & PIPE_CLEAR_COLOR)) {
++         /* Keep depth-only clears tiled even with a sub-500 sample
++          * history. Don't feed their zeroes back into draw history.
++          */
++         return false;
++      }
++   }
++
 +   /* One indexed multi-draw counts once. A color write plus depth test
 +    * and write costs three, even when the initial clears avoid all loads.
 +    * Leave restore traffic and longer passes to the normal tuner.
@@ -1744,7 +1927,7 @@ index aa8bf9a..3759a75 100644
 
     batch->autotune_result = get_result(at, history);
     batch->autotune_result->cost = batch->cost;
-@@ -189,8 +459,21 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -189,8 +489,21 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
     if (use_bypass)
        return true;
 
@@ -1767,7 +1950,7 @@ index aa8bf9a..3759a75 100644
 
        // TODO we should account for clears somehow
        // TODO should we try to notice if there is a drastic change from
-@@ -207,6 +490,8 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -207,6 +520,8 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
         */
        if (avg_samples < 500.0f)
           return true;
@@ -1776,7 +1959,7 @@ index aa8bf9a..3759a75 100644
 
        /* Cost-per-sample is an estimate for the average number of reads+
         * writes for a given passed sample.
-@@ -215,7 +500,7 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -215,7 +530,7 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
        sample_cost /= batch->num_draws;
 
        float total_draw_cost = (avg_samples * sample_cost) / batch->num_draws;
@@ -1785,6 +1968,25 @@ index aa8bf9a..3759a75 100644
            "total_draw_cost=%f\n",
            batch->hash, batch->num_draws, total_samples, avg_samples,
            sample_cost, total_draw_cost);
+@@ -236,7 +551,9 @@ fd_autotune_init(struct fd_autotune *at, struct fd_device *dev)
+
+    at->results_mem = fd_bo_new(dev, sizeof(struct fd_autotune_results),
+                                0, "autotune");
+-   at->results = fd_bo_map(at->results_mem);
++   at->results = at->results_mem ? fd_bo_map(at->results_mem) : NULL;
++   if (at->results)
++      memset(at->results, 0, sizeof(*at->results));
+
+    list_inithead(&at->pending_results);
+ }
+@@ -245,5 +562,6 @@ void
+ fd_autotune_fini(struct fd_autotune *at)
+ {
+    _mesa_hash_table_destroy(at->ht, NULL);
+-   fd_bo_del(at->results_mem);
++   if (at->results_mem)
++      fd_bo_del(at->results_mem);
+ }
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.h b/src/gallium/drivers/freedreno/freedreno_autotune.h
 index a667717..9f208dd 100644
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.h
@@ -1814,10 +2016,10 @@ index 0c3c39e..5b4bf4b 100644
 
     if (track->write_batch == batch)
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
-index 994b60c..1802c91 100644
+index 994b60c..c87caee 100644
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.h
-@@ -109,6 +109,9 @@ struct fd_batch {
+@@ -109,11 +109,18 @@ struct fd_batch {
      */
     BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;
 
@@ -1827,7 +2029,16 @@ index 994b60c..1802c91 100644
     /* is this a non-draw batch (ie compute/blit which has no pfb state)? */
     bool nondraw : 1;
     bool needs_flush : 1;
-@@ -127,6 +130,10 @@ struct fd_batch {
+    bool flushed : 1;
+    bool tessellation : 1; /* tessellation used in batch */
++   bool has_zpass_query : 1; /* Draw stream includes sample-count events. */
++#ifdef FD_WDDM
++   bool lrz_enabled : 1; /* At least one draw enabled LRZ. */
++#endif
+
+    /* Keep track if WAIT_FOR_IDLE is needed for registers we need
+     * to update via RMW:
+@@ -127,6 +134,10 @@ struct fd_batch {
      * passing GMEM.
      */
     BITMASK_ENUM(fd_gmem_reason) gmem_reason;
@@ -2284,7 +2495,7 @@ index b0638e1..fb032c7 100644
  
  /* ctx may be NULL for fences created from the screen.  Such a fence holds a
 diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
-index accf366..173f276 100644
+index accf366..4e48d88 100644
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.c
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
 @@ -731,6 +731,10 @@ flush_ring(struct fd_batch *batch)
@@ -2308,7 +2519,7 @@ index accf366..173f276 100644
 
     if (batch->nondraw) {
        DBG("%p: rendering non-draw", batch);
-@@ -846,6 +853,77 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+@@ -846,6 +853,89 @@ fd_gmem_render_tiles(struct fd_batch *batch)
        ctx->stats.batch_gmem++;
     }
 
@@ -2323,6 +2534,18 @@ index accf366..173f276 100644
 +      }
 +      if (!sysmem && !batch->nondraw) {
 +         /* Overlapping attributes of passes that actually ran tiled. */
++         if (pfb->zsbuf.texture) {
++            struct fd_resource *zs = fd_resource(pfb->zsbuf.texture);
++            if (fd_resource_ubwc_enabled(zs, pfb->zsbuf.level))
++               fd_wddm_count(FD_EVT_AT_Z_UBWC);
++            if (batch->lrz_enabled)
++               fd_wddm_count(FD_EVT_AT_Z_LRZ);
++            if (pfb->zsbuf.format == PIPE_FORMAT_Z32_FLOAT ||
++                pfb->zsbuf.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
++               fd_wddm_count(FD_EVT_AT_Z32);
++            else if (pfb->zsbuf.format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
++               fd_wddm_count(FD_EVT_AT_Z24S8);
++         }
 +         if (batch->cleared)
 +            fd_wddm_count(FD_EVT_GM_CLEAR);
 +         if (batch->restore)

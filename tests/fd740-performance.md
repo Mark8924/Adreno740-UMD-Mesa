@@ -12,7 +12,7 @@ Collect FPS with tracing off, then repeat with `TOPAZ_ESCLOG=1` for diagnosis.
 | `A740_FD_STREAM_COMPARE` | 1 | W3 identical and changing vertex data, including a one-byte change at the end |
 | `A740_FD_BATCH_UPLOADS` | 1 | MC2 buffer copies per nondraw batch and command buffers per submit |
 | `A740_FD_MERGE_WGL` | 0 | Set to 1 to let private DXGI slots share a submit until the explicit producer flush |
-| `A740_FD_CLEAR_SYSMEM` | 1 | A7xx zero-draw full depth clears, optionally with color zero |
+| `A740_FD_CLEAR_SYSMEM` | 0 | Set to 1 to try A7xx zero-draw full depth clears in SYSMEM, optionally with color zero |
 | `A740_FD_BANDWIDTH` | 1 | Additional SYSMEM decisions using completed sample counts |
 | `A740_FD_THREADED_SUBMIT` | 1 | WGL flush time, client waits and presenter backpressure with one MSM worker and eight queue slots |
 | `A740_FD_TC` | 0 | Experimental Gallium threaded context in place of GLThread. Requires `GALLIUM_THREAD` enabled |
@@ -149,6 +149,36 @@ are omitted. Check both the FD and KMD versions when comparing builds.
   after polls, completed fences and submit errors have returned. Window
   boundaries can shift counts because ESC records calls on completion.
   The two-job queue waits on a condition variable tracked by `full`.
+
+## Round 7 on WIN-SHENG
+
+Install the Round 7 native DLL and use the Round 6 procedure below with
+an `mc_r7` output directory and run labels. At both resolutions run
+`00, 01, 01, 00` first. The digits select clear and bandwidth respectively.
+Keep `A740_FD_MERGE_WGL=0` and leave forced modes off. Round 6 measured
+5.27 ms/frame with the clear shortcut and 5.15 without it at 3048 × 2032.
+The default now keeps zero-draw depth clears without a color clear in
+GMEM, even if the history average is below 500 samples. Check for about
+two such passes per frame and no `sys_clear`. Use `11` only as a separate
+clear comparison. Repeat the Zink control and visual checks below.
+
+* With `TOPAZ_ESCLOG=1`, confirm `at_fence_seen` advances in one steady
+  context, `at_processed` is positive and `at_pending` stays bounded.
+  Fence and pending are the last context's values after draining completions
+  and before queuing the new result. Processed counts completions across
+  contexts for the window. ESC omits zero values. A growing queue with a
+  stationary fence calls for checking writeback before changing policy.
+* Compare `sys_bw`, `sys_bw_z`, `gm_zsmall`, `bw_rej_matches`, producer
+  time and waits per frame with bandwidth off and on. Both modes collect
+  results. If completions flow but matches still fail with bandwidth on,
+  trace per-FBO pass signatures and check whether the five-result history
+  evicts matching samples before two accumulate. Test a longer history
+  only if the trace shows eviction.
+* On tiled passes with a depth/stencil attachment, `at_z_ubwc` checks
+  compression at the bound mip and `at_z_lrz` counts batches that enabled
+  LRZ for at least one draw. `at_z32` counts Z32F views with or without
+  stencil and `at_z24s8` counts packed Z24S8. These counts overlap.
+  Check scenes with occlusion queries and resize for depth artifacts.
 
 ## Round 6 on WIN-SHENG
 

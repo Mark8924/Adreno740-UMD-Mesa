@@ -68,7 +68,7 @@ static int64_t draw_limit = 8;
 enum { FD_GMEM_CLEARS_DEPTH_STENCIL = 1, FD_GMEM_DEPTH_ENABLED = 2,
        FD_GMEM_STENCIL_ENABLED = 4, FD_GMEM_BLEND_ENABLED = 8,
        FD_GMEM_LOGICOP_ENABLED = 16, FD_GMEM_FB_READ = 32 };
-enum { PIPE_CLEAR_DEPTH = 1, PIPE_CLEAR_COLOR0 = 4 };
+enum { PIPE_CLEAR_DEPTH = 1, PIPE_CLEAR_COLOR0 = 4, PIPE_CLEAR_COLOR = 0x3fc };
 struct pipe_framebuffer_state {
    unsigned width, height, samples, layers, nr_cbufs;
    struct { bool texture; unsigned nr_samples; } cbufs[2];
@@ -77,7 +77,7 @@ struct pipe_framebuffer_state {
 };
 #define util_framebuffer_get_num_samples(fb) ((fb)->actual_samples)
 #define util_framebuffer_get_num_layers(fb) ((fb)->actual_layers)
-struct fd_autotune {};
+struct fd_autotune { bool results; };
 /* events */
 // Zero-draw policy is exercised in test_fd740_bandwidth.py.
 #define debug_get_option_fd_clear_sysmem() false
@@ -101,7 +101,8 @@ static void test_passes() {
    const unsigned depth = FD_GMEM_CLEARS_DEPTH_STENCIL | FD_GMEM_DEPTH_ENABLED;
    const unsigned clear = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH;
    fd_batch b = {&owner, {1920, 1080, 0, 0, 1, {{true, 0}}, 1, 1, {true, 0}}, 1, 3, depth, clear, 0};
-   auto bypass = [&]() { return fd_autotune_use_bypass(nullptr, &b); };
+   fd_autotune at{true};
+   auto bypass = [&]() { return fd_autotune_use_bypass(&at, &b); };
    auto &fb = b.framebuffer;
    assert(bypass());
    fb.width--; assert(!bypass());

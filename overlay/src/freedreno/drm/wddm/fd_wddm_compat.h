@@ -60,7 +60,10 @@ enum fd_wddm_event {
    FD_EVT_GM_ZCLEAR, FD_EVT_GM_ZRESTORE, FD_EVT_GM_ZERO,
    FD_EVT_GM_ZSMALL, FD_EVT_SYS_BW_Z, FD_EVT_WAIT_CTX,
    FD_EVT_WAIT_NOCTX, FD_EVT_WAIT_DRM,
-   FD_EVT_SYS_CLEAR, FD_EVT_SYS_CLEAR_ZONLY, FD_EVT_BW_REJ_SCREEN,
+   FD_EVT_SYS_CLEAR, FD_EVT_SYS_CLEAR_ZONLY,
+   FD_EVT_AT_FENCE_SEEN, FD_EVT_AT_PROCESSED, FD_EVT_AT_PENDING,
+   FD_EVT_AT_Z_UBWC, FD_EVT_AT_Z_LRZ, FD_EVT_AT_Z32, FD_EVT_AT_Z24S8,
+   FD_EVT_BW_REJ_SCREEN,
    FD_EVT_BW_REJ_MSRT, FD_EVT_BW_REJ_HISTORY, FD_EVT_BW_REJ_OFF,
    FD_EVT_BW_REJ_SUBPASS, FD_EVT_BW_REJ_CBUFS, FD_EVT_BW_REJ_COLOR,
    FD_EVT_BW_REJ_SAMPLES, FD_EVT_BW_REJ_LAYERS, FD_EVT_BW_REJ_RESOLVE,
@@ -75,6 +78,8 @@ enum fd_wddm_event {
    FD_EVT_COUNT
 };
 void fd_wddm_count(enum fd_wddm_event event);
+int fd_wddm_trace_enabled(void);
+void fd_wddm_autotune(uint32_t fence, unsigned processed, unsigned pending);
 
 /* Optional per-process timings, shared by the two presentation paths. */
 enum fd_wddm_stage {
