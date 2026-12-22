@@ -103,7 +103,10 @@ static fd_batch *fd_context_batch_nondraw(fd_context *ctx) {
    run.idx = 31;
    return ctx->batch_nondraw = &run;
 }
-static fd_batch *fd_bc_alloc_batch(fd_context *, bool) { abort(); }
+static fd_batch *fd_bc_alloc_batch(fd_context *ctx, bool nondraw) {
+   assert(nondraw);
+   return fd_context_batch_nondraw(ctx);
+}
 // finish
 // eligible
 static void copy(fd_context *ctx, fd_resource *src, fd_resource *dst, pipe_blit_info *info) {
@@ -182,6 +185,14 @@ int main() {
    src_track = dst_track = {};
    for (unsigned i = 0; i < 16; ++i) copy(&owner, &src, &dst, &info);
    assert(flushes == 2 && !owner.batch_nondraw);
+   // A nonpersistent orphan takes the immediate blit path.
+   v.flags = 0;
+   src_track = dst_track = {};
+   dst.valid_buffer_range = {};
+   info.dst.box.x = 23;
+   copy(&owner, &src, &dst, &info);
+   assert(flushes == 3 && !owner.batch_nondraw && !run.upload_copies);
+   assert(dst.valid_buffer_range.start == 23 && dst.valid_buffer_range.end == 76823);
 }
 """
 

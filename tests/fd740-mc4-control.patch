@@ -1,0 +1,51 @@
+--- a/FdVsZinkMcSim.java
++++ b/FdVsZinkMcSim.java
+@@ -301,12 +301,38 @@
+
+         // MC4: Dynamic buffer churn >= 128 KiB (triggers BO cache + VidMm Evict/MakeResident!)
+         int churnBytes = 128 * 1024;
+-        ByteBuffer churnData = memAlloc(churnBytes);
++        // Fix the arena and write each chunk back to itself. No timed readback
++        // or extra synchronization in the orphan/upload/draw sequence.
++        glFinish();
++        ByteBuffer churnData = memCalloc(CHUNKS * churnBytes);
+         int churnBuf = glGenBuffers();
++        glBindBuffer(GL_COPY_WRITE_BUFFER, churnBuf);
++        rng.setSeed(42);
++        for (int c = 0; c < CHUNKS; c++) {
++            churnData.position(c * churnBytes);
++            float ox = (c&31)*16f - 128f, oz = (c>>5)*16f;
++            for (int q=0;q<QUADS;q++) {
++                float x=ox+rng.nextFloat()*15f, y=rng.nextFloat()*24f, z=oz+rng.nextFloat()*15f;
++                float u0=rng.nextInt(64)/64f, v0=rng.nextInt(64)/64f, u1=u0+1f/64f, v1=v0+1f/64f;
++                int col=0xFF000000|rng.nextInt(0xFFFFFF);
++                churnData.putFloat(x).putFloat(y).putFloat(z).putFloat(u0).putFloat(v0).putInt(col);
++                churnData.putFloat(x+1).putFloat(y).putFloat(z).putFloat(u1).putFloat(v0).putInt(col);
++                churnData.putFloat(x+1).putFloat(y+1).putFloat(z).putFloat(u1).putFloat(v1).putInt(col);
++                churnData.putFloat(x).putFloat(y+1).putFloat(z).putFloat(u0).putFloat(v1).putInt(col);
++            }
++        }
++        churnData.clear();
++        glBufferData(GL_COPY_WRITE_BUFFER, churnData, GL_STATIC_DRAW);
++        for (int c = 0; c < CHUNKS; c++)
++            glCopyBufferSubData(GL_COPY_WRITE_BUFFER, GL_ARRAY_BUFFER,
++                                (long)c * churnBytes, (long)c * chunkBytes, chunkBytes);
++        glFinish();
+         for (int f=0; f<WARM+MEAS; f++) {
+             long ft0 = System.nanoTime();
+             glBindBuffer(GL_COPY_WRITE_BUFFER, churnBuf);
+             glBufferData(GL_COPY_WRITE_BUFFER, churnBytes, GL_STREAM_DRAW);
++            int start = (f & (CHUNKS - 1)) * churnBytes;
++            churnData.clear().position(start).limit(start + churnBytes);
+             glBufferSubData(GL_COPY_WRITE_BUFFER, 0, churnData);
+             glCopyBufferSubData(GL_COPY_WRITE_BUFFER, GL_ARRAY_BUFFER, 0, (long)(f & (CHUNKS - 1)) * chunkBytes, chunkBytes);
+             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+@@ -315,7 +341,7 @@
+             if (f == WARM) t0 = ft0;
+             if (f >= WARM) { fm[f-WARM]=(ft1-ft0)/1e6; sm[f-WARM]=(ft1-st0)/1e6; wm[f-WARM]=0; }
+         }
+-        report("MC4_128k_orphan_churn", fm, sm, wm, t0, System.nanoTime());
++        report("MC4_fixed_mesh_churn", fm, sm, wm, t0, System.nanoTime());
+
+         for (long fn : fences) if (fn != 0) glDeleteSync(fn);
+         glFinish();
