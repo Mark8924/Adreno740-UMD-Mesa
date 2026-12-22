@@ -1754,6 +1754,11 @@ esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
          "gm_restore", "gm_blend", "gm_depth", "gm_many",
          "gm_small", "gm_other", "sys_bw",
          "kick_poll", "kick_fence", "copy_barrier", "gm_zstore", "gm_subhd",
+         "gm_mrt", "gm_nocolor", "gm_fbread",
+         "gm_stencil", "gm_logicop", "gm_msaa",
+         "gm_zclear", "gm_zrestore", "gm_zero",
+         "gm_zsmall", "sys_bw_z", "wait_ctx",
+         "wait_noctx", "wait_drm",
       };
       _Static_assert(sizeof(event_names) / sizeof(event_names[0]) == FD_EVT_COUNT, "event names");
       for (unsigned i = 0; i < FD_EVT_COUNT; i++) {

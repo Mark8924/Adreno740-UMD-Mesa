@@ -41,7 +41,14 @@ static void fd_wddm_count(enum fd_wddm_event reason) { events[reason]++; }
     source += function(drm / "freedreno_drmif.h", "static inline bool\nfd_fence_submitted(")
     source += function(drm / "freedreno_ringbuffer_sp.c", "void\nfd_fence_sp_kick(")
     source += function(drm / "freedreno_pipe.c", "void\nfd_fence_flush(")
-    source += function(drm / "freedreno_pipe.c", "int\nfd_pipe_wait_timeout(")
+    pipe = (drm / "freedreno_pipe.c").read_text()
+    header = (drm / "freedreno_drmif.h").read_text()
+    start = header.index("int fd_pipe_wait_timeout_tagged(")
+    source += header[start:header.index("#endif", start)]
+    start = pipe.index("#ifdef FD_WDDM\nint\nfd_pipe_wait_timeout(")
+    source += pipe[start:pipe.index("uint32_t\nfd_pipe_emit_fence(", start)]
+    resource = (fd / "freedreno_resource.c").read_text()
+    assert resource.count('wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", false)') == 2
     flush = function(fd / "freedreno_fence.c", "static bool\nfence_flush(")
     if "in_dt\n{\n#ifdef FD_WDDM" not in flush:
         raise AssertionError("WDDM batch recording must remain inside the annotated fence_flush")
@@ -448,6 +455,7 @@ int main(int argc, char **argv) {
       assert(fd_pipe_fence_finish(NULL, &ctx.base, &handle, 0));
    assert(!pthread_join(thread, NULL));
    assert(submitted == 1 && recorded == 1 && waited == 2);
+   assert(events[FD_EVT_WAIT_CTX] == 1 && events[FD_EVT_WAIT_NOCTX] == 1);
    f.submit_error = -EIO;
    assert(!fd_pipe_fence_finish(NULL, NULL, &handle, UINT64_MAX));
    f.submit_error = 0;
@@ -475,7 +483,9 @@ int main(int argc, char **argv) {
    assert(bo_sync(&bo, FD_BO_PREP_NOSYNC) == -EBUSY && waited == 2 && !refs);
    assert(!bo_sync(&bo, FD_BO_PREP_FLUSH) && waited == 2 && !refs);
    failure = -EIO;
+   assert(!events[FD_EVT_WAIT_DRM]);
    assert(bo_sync(&bo, 1) == -EIO && waited == 7 && !refs);
+   assert(events[FD_EVT_WAIT_DRM] == 5);
    bo.nr_fences = 0;
    assert(!bo_sync(&bo, 1) && !refs);
 
@@ -530,6 +540,7 @@ int main(int argc, char **argv) {
    free(bos);
    waited = failure = 0;
    test_queue();
+   assert(events[FD_EVT_WAIT_DRM] == 5 && events[FD_EVT_WAIT_NOCTX] == 2);
    test_tc();
    puts("FD740 deferred handoff, polling, errors, rollover, BOs and KMD deadlines passed");
 }

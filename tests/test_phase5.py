@@ -71,6 +71,7 @@ struct pipe_framebuffer_state {
    unsigned width, height, samples, layers, nr_cbufs;
    struct { bool texture; unsigned nr_samples; } cbufs[2];
    unsigned actual_samples, actual_layers;
+   struct { bool texture; unsigned nr_samples; } zsbuf;
 };
 #define util_framebuffer_get_num_samples(fb) ((fb)->actual_samples)
 #define util_framebuffer_get_num_layers(fb) ((fb)->actual_layers)
@@ -92,7 +93,7 @@ static void test_passes() {
    context owner = {&screen};
    const unsigned depth = FD_GMEM_CLEARS_DEPTH_STENCIL | FD_GMEM_DEPTH_ENABLED;
    const unsigned clear = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH;
-   fd_batch b = {&owner, {1920, 1080, 0, 0, 1, {{true, 0}}, 1, 1}, 1, 3, depth, clear, 0};
+   fd_batch b = {&owner, {1920, 1080, 0, 0, 1, {{true, 0}}, 1, 1, {true, 0}}, 1, 3, depth, clear, 0};
    auto bypass = [&]() { return fd_autotune_use_bypass(nullptr, &b); };
    auto &fb = b.framebuffer;
    assert(bypass());
@@ -136,7 +137,7 @@ static void test_passes() {
    fb.cbufs[0].texture = false; assert(!bypass());
    fb.cbufs[0].texture = true;
    unsigned *fields[] = {&fb.samples, &fb.layers, &fb.actual_samples,
-                         &fb.actual_layers, &fb.cbufs[0].nr_samples};
+                         &fb.actual_layers, &fb.cbufs[0].nr_samples, &fb.zsbuf.nr_samples};
    for (auto field : fields) {
       unsigned saved = *field;
       *field = 2; assert(!bypass());

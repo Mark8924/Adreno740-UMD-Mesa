@@ -11,7 +11,7 @@ Collect FPS with tracing off, then repeat with `TOPAZ_ESCLOG=1` for diagnosis.
 | `A740_FD_WIDE_BLIT` | 1 | Aligned A7xx 16-byte buffer copies in MC2 and MC4 |
 | `A740_FD_STREAM_COMPARE` | 1 | W3 identical and changing vertex data, including a one-byte change at the end |
 | `A740_FD_BATCH_UPLOADS` | 1 | MC2 buffer copies per nondraw batch and command buffers per submit |
-| `A740_FD_MERGE_WGL` | 1 | Let private DXGI slots share a submit until the explicit producer flush |
+| `A740_FD_MERGE_WGL` | 0 | Set to 1 to let private DXGI slots share a submit until the explicit producer flush |
 | `A740_FD_BANDWIDTH` | 1 | Additional SYSMEM decisions using completed sample counts |
 | `A740_FD_THREADED_SUBMIT` | 1 | WGL flush time, client waits and presenter backpressure with one MSM worker and eight queue slots |
 | `A740_FD_TC` | 0 | Experimental Gallium threaded context in place of GLThread. Requires `GALLIUM_THREAD` enabled |
@@ -84,7 +84,7 @@ slots. GPU timestamps are needed to compare GPU execution time.
   kernel waits averaged 32.09 ms. These timers overlap. The sample
   alone cannot establish a leak or identify the GPU work responsible.
 
-## Round 4 on WIN-SHENG
+## Rounds 4 and 5 on WIN-SHENG
 
 Compare steady windows at each resolution. Divide event counts by the
 number of producer waits. The new fields are counts only. Zero fields
@@ -100,7 +100,7 @@ are omitted. Check both the FD and KMD versions when comparing builds.
   `kick_shared`, `kick_fd`, `kick_pipe` and `kick_limit` cover implicit
   sharing, output fence FDs, pipe changes or pipe flushes, and merge limits.
   `merge_wgl` counts eligible BO encounters, including those in groups
-  that end for another reason. Compare with `A740_FD_MERGE_WGL=0`.
+  that end for another reason. Round 5 defaults to separate submissions.
 * **Copy runs.** Compare `copy_start` and `copy_join` with `buf_blit`.
   One start and three joins indicate four copies recorded together.
   Immediate copies report the first rejection. `copy_source` means neither
@@ -119,13 +119,34 @@ are omitted. Check both the FD and KMD versions when comparing builds.
   `ubwc0` spans both modes and indicates compression on color slot zero.
   `sys_bw` counts additional bandwidth selections before debug overrides.
   Two comparable completed results from the same FBO are required.
-  High coverage, depth stores and multiple draw subpasses stay with
-  the prior policy. Use `A740_FD_BANDWIDTH=0` to isolate this change.
+  `sys_bw_z` is the subset with a depth store. Set `A740_FD_BANDWIDTH=0`
+  to isolate the tuner. The cleared-pass shortcut runs first and needs a
+  color clear, a depth clear if testing depth, no restore, no blending,
+  and at least 1920 × 1080 pixels. A depth store alone is allowed.
+* **Depth and stencil.** The bandwidth path requires one color target
+  and one draw subpass. With depth testing or a Z/S clear, it requires
+  1–4 draws and peak passed samples at most half the framebuffer area.
+  A multi-draw counts once and failed depth tests are invisible to ZPASS.
+  The model charges for packed partial clears and discounts GMEM traffic
+  by half on uncleared Z/S passes where binning can skip empty tiles.
+  `gm_zsmall` counts 1–4 draws with a depth store. `gm_zero` separates
+  zero-draw batches within `gm_small`. `gm_zclear` and `gm_zrestore`
+  count depth clears and loads independently of `gm_other`.
+  The overlapping parts of `gm_other` are `gm_mrt` (more than one color
+  slot), `gm_nocolor` (zero slots), `gm_msaa`, `gm_fbread`, `gm_stencil`
+  (test enabled) and `gm_logicop`. A6xx tracks logic ops here only for
+  a single color slot.
 * **Wait interpretation.** Mesa polls a GL sync before a blocking wait.
   The FD `client` timer covers nonzero-timeout Gallium fence finishes with
   a context. It can overlap `producer` and includes worker time. A missing
   FD timer on Zink gives no measurement of Zink client waits. Neither the
   GL queue depth nor the identity of an individual pass is in these totals.
+  Compare `47` with the sum of `wait_ctx` (Gallium with a context),
+  `wait_noctx` (including the DXGI producer wait) and `wait_drm` (direct
+  DRM callers such as blocking BO prep). These count entries to MSM waits
+  after polls, completed fences and submit errors have returned. Window
+  boundaries can shift counts because ESC records calls on completion.
+  The two-job queue waits on a condition variable tracked by `full`.
 
 For host tests, use a temporary copy of Mesa 3b45ed48 with the common
 Turnip changes and the native patch. The four patch inputs changed by

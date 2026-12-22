@@ -28,7 +28,14 @@ def main():
     source += "}\n"
     source += section(tuner, "DEBUG_GET_ONCE_BOOL_OPTION(", "#endif")
     source += section(tuner, "static bool\nfallback_use_bypass(", "void\nfd_autotune_init(")
-    source += TESTS
+    gmem = (fd / "freedreno_gmem.c").read_text()
+    source += """
+static void classify(struct fd_batch *batch, bool sysmem) {
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+   if (fd_wddm_trace_begin()) {
+"""
+    source += section(gmem, "      if (!sysmem && !batch->nondraw)", "      /* Classify color")
+    source += "   }\n}\n" + TESTS
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "bandwidth"
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
@@ -39,7 +46,11 @@ def main():
             result = subprocess.run([exe], env=dict(os.environ, TOPAZ_ESCLOG=mode),
                                     capture_output=True, text=True)
             assert result.returncode == 0, result.stderr
-            assert result.stderr == (" kick_frame=1 sys_bw=1" if mode == "1" else "")
+            expected = (" gm_clear=1 gm_restore=1 gm_small=2 gm_other=2"
+                        " gm_zstore=1 gm_mrt=1 gm_nocolor=1 gm_fbread=1 gm_stencil=1"
+                        " gm_logicop=1 gm_msaa=1 gm_zclear=1 gm_zrestore=1 gm_zero=1 gm_zsmall=1"
+                        " kick_frame=1 sys_bw=1")
+            assert result.stderr == (expected if mode == "1" else ""), result.stderr
 
 
 PRELUDE = r"""
@@ -60,10 +71,20 @@ static int QueryPerformanceCounter(LARGE_INTEGER *t) { t->QuadPart = ++clocks; r
 enum { FD_GMEM_CLEARS_DEPTH_STENCIL = 1, FD_GMEM_DEPTH_ENABLED = 2,
        FD_GMEM_STENCIL_ENABLED = 4, FD_GMEM_BLEND_ENABLED = 8,
        FD_GMEM_LOGICOP_ENABLED = 16, FD_GMEM_FB_READ = 32 };
-enum { PIPE_CLEAR_DEPTH = 1, PIPE_CLEAR_COLOR0 = 4 };
+enum { PIPE_CLEAR_DEPTH = 1, PIPE_CLEAR_STENCIL = 2, PIPE_CLEAR_COLOR0 = 4 };
+struct fd_resource { struct { unsigned cpp; } layout; struct fd_resource *stencil; };
+struct util_format_description { bool depth, stencil; };
+static const struct util_format_description formats[] = {{true, false}, {true, true}};
+static struct fd_resource color, zbuf, stencil;
+#define fd_resource(r) (r)
+#define util_format_description(f) (&formats[f])
+#define util_format_has_depth(d) ((d)->depth)
+#define util_format_has_stencil(d) ((d)->stencil)
+#define util_format_get_blocksize(f) (f)
+#define util_format_is_yuv(f) ((f) == 99)
 struct pipe_framebuffer_state {
    unsigned width, height, layers, samples, nr_cbufs, actual_samples, actual_layers;
-   struct { bool texture; unsigned nr_samples; } cbufs[8], zsbuf;
+   struct { struct fd_resource *texture; unsigned nr_samples, format; } cbufs[8], zsbuf;
 };
 #define util_framebuffer_get_num_samples(f) ((f)->actual_samples)
 #define util_framebuffer_get_num_layers(f) ((f)->actual_layers)
@@ -82,6 +103,7 @@ struct fd_batch {
    struct pipe_framebuffer_state framebuffer;
    struct fd_batch_result *autotune_result;
    struct subpass *subpass;
+   bool nondraw;
    unsigned num_draws, cost, cleared, restore, resolve, gmem_reason, hash;
 };
 #define process_results(at) ((void)(at))
@@ -101,12 +123,7 @@ static bool bypass(void) {
    at.cur = (struct fd_batch_result){0};
    return fd_autotune_use_bypass(&at, &b);
 }
-static void setup(unsigned width, unsigned height, unsigned n, unsigned cost,
-                  unsigned reasons, unsigned clear, unsigned restore, uint64_t samples) {
-   b = (struct fd_batch){.ctx = &ctx, .framebuffer = {width, height, 1, 1, 1, 1, 1, {{true, 0}}, {true, 0}},
-      .subpass = &sub, .num_draws = n, .cost = cost, .cleared = clear, .restore = restore,
-      .resolve = PIPE_CLEAR_COLOR0, .gmem_reason = reasons};
-   sub.num_draws = n;
+static void measure(uint64_t samples) {
    at.history = (struct fd_batch_history){0};
    assert(!bypass());
    prev[0] = at.cur;
@@ -117,9 +134,105 @@ static void setup(unsigned width, unsigned height, unsigned n, unsigned cost,
    prev[0].next = &prev[1];
    at.history.num_results++;
 }
+static void setup(unsigned width, unsigned height, unsigned n, unsigned cost,
+                  unsigned reasons, unsigned clear, unsigned restore, uint64_t samples) {
+   b = (struct fd_batch){.ctx = &ctx, .framebuffer = {width, height, 1, 1, 1, 1, 1, {{&color, 0, 4}}, {&zbuf, 0, 0}},
+      .subpass = &sub, .num_draws = n, .cost = cost, .cleared = clear, .restore = restore,
+      .resolve = PIPE_CLEAR_COLOR0, .gmem_reason = reasons};
+   sub.num_draws = n;
+   measure(samples);
+}
+static void test_zs(bool log) {
+   const unsigned c = PIPE_CLEAR_COLOR0, z = PIPE_CLEAR_DEPTH, s = PIPE_CLEAR_STENCIL;
+   const unsigned depth = FD_GMEM_DEPTH_ENABLED, clear = FD_GMEM_CLEARS_DEPTH_STENCIL;
+   const unsigned blend = FD_GMEM_BLEND_ENABLED;
+   zbuf.layout.cpp = 4;
+   stencil.layout.cpp = 1;
+   setup(1000, 1000, 4, 12, depth, 0, c | z, 300000);
+   b.resolve = c | z;
+   measure(300000);
+   assert(bypass() && events[FD_EVT_SYS_BW_Z] == (unsigned)log);
+   enabled = false; assert(!bypass()); enabled = true;
+   prev[1].samples_passed = 500001; assert(!bypass());
+   prev[1].samples_passed = 300000;
+   prev[1].resolve = c; assert(!bypass());
+   prev[1].resolve = c | z;
+   b.framebuffer.zsbuf.texture = NULL; assert(!bypass());
+   b.framebuffer.zsbuf.texture = &zbuf;
+   zbuf.layout.cpp = 0; assert(!bypass()); zbuf.layout.cpp = 4;
+   b.framebuffer.cbufs[0].format = 99; assert(!bypass());
+   b.framebuffer.cbufs[0].format = 4;
+   // No loads, no clears: empty bins can skip stores.
+   b.restore = 0;
+   measure(450000); assert(!bypass());
+   measure(300000); assert(bypass());
+   b.num_draws = sub.num_draws = 5; b.cost = 15;
+   measure(100000); assert(!bypass());
+   b.num_draws = sub.num_draws = 1;
+   b.cost = 4;
+   b.gmem_reason = depth | clear | blend;
+   b.cleared = b.resolve = c | z | s;
+   b.framebuffer.zsbuf.format = 1;
+   // Packed: clear/store 8 B per pixel, draws 16 B per passed sample.
+   measure(55555); assert(bypass());
+   measure(55556); assert(!bypass());
+   // Separate stencil adds exactly one byte per clear and store.
+   zbuf.stencil = &stencil;
+   measure(62500); assert(bypass());
+   measure(62501); assert(!bypass());
+   // Stencil clear with no stencil test or depth draw.
+   b.gmem_reason = clear;
+   b.cleared = s; b.resolve = c | s; b.cost = 1;
+   measure(250000); assert(bypass());
+   zbuf.stencil = NULL;
+   measure(250000); assert(bypass());
+   b.gmem_reason = depth | clear;
+   b.cost = 3;
+   b.cleared = b.resolve = c | z;
+   // Packed partial clear adds one GMEM restore and one SYSMEM read.
+   measure(100000); assert(bypass() && !b.restore);
+   measure(120000); assert(!bypass() && !b.restore);
+   b.framebuffer.zsbuf.format = 0;
+   measure(80000); assert(!bypass());
+   zbuf.layout.cpp = 2; measure(80000); assert(bypass());
+   b.framebuffer.cbufs[0].format = 2; measure(80000); assert(!bypass());
+   b.framebuffer.cbufs[0].format = 4;
+   for (unsigned bit = FD_GMEM_STENCIL_ENABLED; bit <= FD_GMEM_FB_READ; bit *= 2) {
+      if (bit == blend) continue;
+      b.gmem_reason = depth | clear | bit;
+      measure(20000); assert(!bypass());
+   }
+   b.gmem_reason = depth | clear;
+   b.framebuffer.zsbuf.nr_samples = 2;
+   measure(20000); assert(!bypass());
+   b.framebuffer.zsbuf.nr_samples = 0;
+   b.resolve |= s; measure(20000); assert(!bypass());
+   b.resolve = c | z; b.cleared = c;
+   measure(20000); assert(!bypass());
+   b.gmem_reason = depth;
+   b.restore = z;
+   measure(20000); assert(bypass());
+   prev[0].samples_passed = UINT64_MAX; assert(!bypass());
+}
+static void test_counters(void) {
+   b = (struct fd_batch){.framebuffer = {.width = 1920, .height = 1080, .nr_cbufs = 2, .samples = 4},
+      .num_draws = 2, .resolve = PIPE_CLEAR_DEPTH, .cleared = PIPE_CLEAR_DEPTH,
+      .restore = PIPE_CLEAR_DEPTH, .gmem_reason = FD_GMEM_FB_READ |
+         FD_GMEM_STENCIL_ENABLED | FD_GMEM_LOGICOP_ENABLED};
+   classify(&b, true);
+   b.nondraw = true;
+   classify(&b, false);
+   b.nondraw = false;
+   classify(&b, false);
+   b = (struct fd_batch){.framebuffer = {.width = 1920, .height = 1080}};
+   classify(&b, false);
+   dump();
+   dump();
+}
 int main(void) {
    bool log = getenv("TOPAZ_ESCLOG")[0] == '1';
    assert(fd_wddm_trace_begin() == log && clocks == log);
+   test_counters();
    const unsigned c = PIPE_CLEAR_COLOR0, blend = FD_GMEM_BLEND_ENABLED;
    setup(3048, 2032, 24, 48, blend, 0, c, 2100000);
    assert(bypass() && events[FD_EVT_SYS_BW] == (unsigned)log);
@@ -159,6 +272,7 @@ int main(void) {
    b.num_draws = sub.num_draws = b.cost = 0;
    b.cleared = c;
    assert(!bypass());
+   test_zs(log);
 }
 """
 

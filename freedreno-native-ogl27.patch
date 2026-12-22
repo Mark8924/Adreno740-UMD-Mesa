@@ -279,7 +279,7 @@ index 6c64e64..2868a5a 100644
     free(dev);
  }
 diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
-index 4f96c15..a8bbbfb 100644
+index 4f96c15..7df1c30 100644
 --- a/src/freedreno/drm/freedreno_drmif.h
 +++ b/src/freedreno/drm/freedreno_drmif.h
 @@ -98,6 +98,8 @@ struct fd_fence {
@@ -312,7 +312,18 @@ index 4f96c15..a8bbbfb 100644
  void fd_fence_flush(struct fd_fence *f);
  int fd_fence_wait(struct fd_fence *f);
 
-@@ -223,7 +234,10 @@ struct fd_bo {
+@@ -203,6 +214,10 @@ int fd_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence);
+ /* timeout in nanosec */
+ int fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
+                          uint64_t timeout);
++#ifdef FD_WDDM
++int fd_pipe_wait_timeout_tagged(struct fd_pipe *pipe, const struct fd_fence *fence,
++                                uint64_t timeout, enum fd_wddm_event origin);
++#endif
+
+ /* buffer-object functions:
+  */
+@@ -223,7 +238,10 @@ struct fd_bo {
        NO_CACHE = 0,
        BO_CACHE = 1,
        RING_CACHE = 2,
@@ -325,7 +336,7 @@ index 4f96c15..a8bbbfb 100644
     /* Most recent index in submit's bo table, used to optimize the common
      * case where a bo is used many times in the same submit.
 diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
-index 53b7228..a03d068 100644
+index 53b7228..c2e0d92 100644
 --- a/src/freedreno/drm/freedreno_pipe.c
 +++ b/src/freedreno/drm/freedreno_pipe.c
 @@ -8,6 +8,7 @@
@@ -336,10 +347,27 @@ index 53b7228..a03d068 100644
 
  /**
   * priority of zero is highest priority, and higher numeric values are
-@@ -175,13 +176,43 @@ int
+@@ -171,17 +172,63 @@ fd_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence)
+    return fd_pipe_wait_timeout(pipe, fence, ~0);
+ }
+
++#ifdef FD_WDDM
+ int
  fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
                       uint64_t timeout)
  {
++   return fd_pipe_wait_timeout_tagged(pipe, fence, timeout, FD_EVT_WAIT_DRM);
++}
++
++int
++fd_pipe_wait_timeout_tagged(struct fd_pipe *pipe, const struct fd_fence *fence,
++                            uint64_t timeout, enum fd_wddm_event origin)
++#else
++int
++fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
++                     uint64_t timeout)
++#endif
++{
 +#ifdef FD_WDDM
 +   /* ready starts signalled, even before a deferred submit is queued.
 +    * A poll must kick that submit, but must not wait on a worker or GPU.
@@ -374,13 +402,16 @@ index 53b7228..a03d068 100644
     if (!timeout)
        return -ETIMEDOUT;
 
-+#ifndef FD_WDDM
++#ifdef FD_WDDM
++   /* Count only calls reaching MSM, excluding polls and worker waits. */
++   fd_wddm_count(origin);
++#else
     fd_pipe_flush(pipe, fence->ufence);
 +#endif
 
     return pipe->funcs->wait(pipe, fence, timeout);
  }
-@@ -282,7 +313,15 @@ fd_fence_flush(struct fd_fence *f)
+@@ -282,7 +329,15 @@ fd_fence_flush(struct fd_fence *f)
      * TODO we could simplify this to remove the flush_sync part of
      * fd_pipe_sp_flush() and just rely on the util_queue_fence_wait()
      */
@@ -1381,10 +1412,10 @@ index e5ce65a..8f02127 100644
                      ->stateobj;
           fd6_state_add_group(&emit->state, state, FD6_GROUP_BLEND);
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
-index aa8bf9a..2ac31dd 100644
+index aa8bf9a..a2a2768 100644
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -3,10 +3,19 @@
+@@ -3,10 +3,21 @@
   * SPDX-License-Identifier: MIT
   */
 
@@ -1395,6 +1426,8 @@ index aa8bf9a..2ac31dd 100644
  #include "freedreno_util.h"
 
 +#ifdef FD_WDDM
++#include "freedreno_resource.h"
++#include "util/format/u_format.h"
 +#include "util/u_framebuffer.h"
 +
 +DEBUG_GET_ONCE_BOOL_OPTION(fd_smallpass_sysmem, "A740_FD_SMALLPASS_SYSMEM", true)
@@ -1404,7 +1437,7 @@ index aa8bf9a..2ac31dd 100644
  /**
   * Tracks, for a given batch key (which maps to a FBO/framebuffer state),
   *
-@@ -139,8 +148,16 @@ fallback_use_bypass(struct fd_batch *batch)
+@@ -139,8 +150,16 @@ fallback_use_bypass(struct fd_batch *batch)
  {
     struct pipe_framebuffer_state *pfb = &batch->framebuffer;
 
@@ -1422,32 +1455,52 @@ index aa8bf9a..2ac31dd 100644
         (batch->num_draws > 5) || (pfb->samples > 1)) {
        return false;
     }
-@@ -148,6 +165,63 @@ fallback_use_bypass(struct fd_batch *batch)
+@@ -148,6 +167,122 @@ fallback_use_bypass(struct fd_batch *batch)
     return true;
  }
 
 +#ifdef FD_WDDM
 +DEBUG_GET_ONCE_BOOL_OPTION(fd_bandwidth, "A740_FD_BANDWIDTH", true)
 +
-+/* Adapt Turnip's bandwidth comparison to FD's attachment-access units.
-+ * A single color attachment lets us cancel bytes/pixel. Count only color
-+ * loads/stores as GMEM traffic, charging any depth tests to SYSMEM.
-+ * Z writes and multiple subpasses make that estimate unreliable.
-+ */
++/* fd6 loads/stores a packed Z/S surface once for either aspect. */
++static unsigned
++zs_cpp(unsigned mask, unsigned depth, unsigned stencil)
++{
++   if (!stencil)
++      return (mask & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) ? depth : 0;
++   return ((mask & PIPE_CLEAR_DEPTH) ? depth : 0) +
++          ((mask & PIPE_CLEAR_STENCIL) ? stencil : 0);
++}
++
 +static bool
 +bandwidth_bypass(struct fd_batch *batch, struct fd_batch_history *history)
 +{
 +   struct pipe_framebuffer_state *fb = &batch->framebuffer;
 +   struct fd_batch_result *cur = batch->autotune_result;
++   const unsigned zs = PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL;
++   unsigned masks = batch->cleared | batch->restore | batch->resolve;
++   bool depth = batch->gmem_reason & FD_GMEM_DEPTH_ENABLED;
++   bool zclear = batch->gmem_reason & FD_GMEM_CLEARS_DEPTH_STENCIL;
 +   if (!batch->num_draws || batch->subpass->num_draws != batch->num_draws ||
 +       fb->nr_cbufs != 1 || !fb->cbufs[0].texture ||
 +       fb->samples > 1 || fb->layers > 1 || (fb->zsbuf.texture && fb->zsbuf.nr_samples) ||
-+       batch->resolve != PIPE_CLEAR_COLOR0 ||
-+       (batch->gmem_reason & (FD_GMEM_FB_READ | FD_GMEM_LOGICOP_ENABLED |
-+                              FD_GMEM_STENCIL_ENABLED | FD_GMEM_CLEARS_DEPTH_STENCIL)) ||
-+       batch->cost < batch->num_draws || batch->cost > 3 * batch->num_draws ||
++       !(batch->resolve & PIPE_CLEAR_COLOR0) || (masks & ~(PIPE_CLEAR_COLOR0 | zs)) ||
++       (batch->gmem_reason & ~(FD_GMEM_DEPTH_ENABLED | FD_GMEM_CLEARS_DEPTH_STENCIL |
++                               FD_GMEM_BLEND_ENABLED)) ||
++       zclear != !!(batch->cleared & zs) ||
++       ((masks & zs) && !depth && !zclear) ||
++       batch->cost < batch->num_draws ||
++       batch->cost > (depth ? 4ULL : 3ULL) * batch->num_draws ||
++       util_format_is_yuv(fb->cbufs[0].format) ||
 +       util_framebuffer_get_num_samples(fb) != 1 ||
 +       util_framebuffer_get_num_layers(fb) != 1)
++      return false;
++
++   /* ZPASS misses rejected fragments and one multi-draw counts once.
++    * Only expand the policy to short Z/S passes, never infer low cost
++    * from the draw count alone. */
++   bool use_zs = depth || zclear;
++   if (use_zs && (!fb->zsbuf.texture || batch->num_draws >= 5))
 +      return false;
 +
 +   /* The same FBO can alternate heavy and light passes. Use the peak
@@ -1469,15 +1522,54 @@ index aa8bf9a..2ac31dd 100644
 +      peak = MAX2(peak, prev->samples_passed);
 +      matches++;
 +   }
-+   if (matches < 2 || !pixels || peak > pixels)
++   if (matches < 2 || !pixels || pixels > UINT32_MAX || peak > pixels)
 +      return false;
 +
-+   uint64_t draws = peak * cur->cost / cur->draws;
-+   uint64_t sys = draws + ((cur->cleared & PIPE_CLEAR_COLOR0) ? pixels : 0);
-+   uint64_t tile = pixels * ((cur->restore & PIPE_CLEAR_COLOR0) ? 2 : 1);
-+   /* Like TU, allow 10% for tile replay and retain 10% of draw cost.
-+    * For tiny draw counts TU skips tuning. Also allow a measured single
-+    * opaque color pass, even if it starts with a full clear. */
++   unsigned color = util_format_get_blocksize(fb->cbufs[0].format);
++   if (!color)
++      return false;
++
++   uint64_t loads = (cur->restore & PIPE_CLEAR_COLOR0) ? color : 0;
++   uint64_t stores = color;
++   uint64_t clears = (cur->cleared & PIPE_CLEAR_COLOR0) ? color : 0;
++   uint64_t draws;
++   if (use_zs) {
++      struct fd_resource *rsc = fd_resource(fb->zsbuf.texture);
++      const struct util_format_description *desc =
++         util_format_description(fb->zsbuf.format);
++      unsigned aspects = (util_format_has_depth(desc) ? PIPE_CLEAR_DEPTH : 0) |
++                         (util_format_has_stencil(desc) ? PIPE_CLEAR_STENCIL : 0);
++      unsigned z = rsc->layout.cpp;
++      unsigned s = rsc->stencil ? rsc->stencil->layout.cpp : 0;
++      if (!z || (rsc->stencil && !s) || (masks & zs & ~aspects) ||
++          (depth && !(aspects & PIPE_CLEAR_DEPTH)) || peak > pixels / 2)
++         return false;
++
++      /* Mirror gmem_key_init's implicit restore without changing the batch.
++       * A partial packed clear also reads the old pixel in fd6_blitter. */
++      unsigned preserve = zclear ? aspects & ~cur->cleared : 0;
++      loads += zs_cpp(cur->restore | preserve, z, s);
++      stores += zs_cpp(cur->resolve, z, s);
++      clears += zs_cpp(cur->cleared, z, s);
++      if (preserve && !s)
++         clears += z;
++
++      /* Charge every passed sample for the most expensive combination
++       * seen in this pass, including a possible depth read and write. */
++      unsigned color_ops = (cur->reasons & FD_GMEM_BLEND_ENABLED) ? 2 : 1;
++      if (cur->cost > (color_ops + (depth ? 2 : 0)) * cur->draws)
++         return false;
++      draws = peak * (color_ops * color + (depth ? 2 * z : 0));
++   } else {
++      draws = (peak * cur->cost / cur->draws) * color;
++   }
++
++   uint64_t sys = pixels * clears + draws;
++   uint64_t tile = pixels * (loads + stores);
++   /* Without a clear, fd6 can skip empty bins. Discount the full-frame
++    * estimate for Z/S passes. Keep the opaque exception color-only. */
++   if (use_zs && !cur->cleared)
++      tile /= 2;
 +   return 10 * sys <= 11 * tile + draws ||
 +          (cur->draws < 5 && cur->cost == cur->draws && !cur->reasons);
 +}
@@ -1486,7 +1578,7 @@ index aa8bf9a..2ac31dd 100644
  /**
   * A magic 8-ball that tells the gmem code whether we should do bypass mode
   * for moar fps.
-@@ -177,6 +251,28 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -177,6 +312,29 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
           return fallback_use_bypass(batch);
     }
 
@@ -1498,6 +1590,7 @@ index aa8bf9a..2ac31dd 100644
 +   if (batch->num_draws && batch->num_draws <= 32 &&
 +       (uint64_t)pfb->width * pfb->height >= 1920ULL * 1080 &&
 +       pfb->samples <= 1 && pfb->layers <= 1 &&
++       !(pfb->zsbuf.texture && pfb->zsbuf.nr_samples) &&
 +       pfb->nr_cbufs == 1 && pfb->cbufs[0].texture &&
 +       !batch->restore && (batch->cleared & PIPE_CLEAR_COLOR0) &&
 +       (!(batch->gmem_reason & FD_GMEM_DEPTH_ENABLED) ||
@@ -1515,13 +1608,15 @@ index aa8bf9a..2ac31dd 100644
     struct fd_batch_history *history = get_history(at, batch);
     if (!history)
        return fallback_use_bypass(batch);
-@@ -189,8 +285,15 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -189,8 +347,17 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
     if (use_bypass)
        return true;
 
 +#ifdef FD_WDDM
 +   if (debug_get_option_fd_bandwidth() && bandwidth_bypass(batch, history)) {
 +      fd_wddm_count(FD_EVT_SYS_BW);
++      if (batch->resolve & PIPE_CLEAR_DEPTH)
++         fd_wddm_count(FD_EVT_SYS_BW_Z);
 +      return true;
 +   }
 +#endif
@@ -1532,7 +1627,7 @@ index aa8bf9a..2ac31dd 100644
 
        // TODO we should account for clears somehow
        // TODO should we try to notice if there is a drastic change from
-@@ -207,6 +310,8 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -207,6 +374,8 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
         */
        if (avg_samples < 500.0f)
           return true;
@@ -1541,7 +1636,7 @@ index aa8bf9a..2ac31dd 100644
 
        /* Cost-per-sample is an estimate for the average number of reads+
         * writes for a given passed sample.
-@@ -215,7 +320,7 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -215,7 +384,7 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
        sample_cost /= batch->num_draws;
 
        float total_draw_cost = (avg_samples * sample_cost) / batch->num_draws;
@@ -1942,7 +2037,7 @@ index ac7d2d4..a10b7b8 100644
        update_draw_stats(ctx, info, draws, num_draws);
 
 diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
-index b0638e1..e01a98d 100644
+index b0638e1..fb032c7 100644
 --- a/src/gallium/drivers/freedreno/freedreno_fence.c
 +++ b/src/gallium/drivers/freedreno/freedreno_fence.c
 @@ -6,6 +6,10 @@
@@ -1986,7 +2081,7 @@ index b0638e1..e01a98d 100644
  }
  
  void
-@@ -139,19 +159,42 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+@@ -139,19 +159,43 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
     if (fence->last_fence)
        return fd_pipe_fence_finish(pscreen, pctx, fence->last_fence, timeout);
  
@@ -2016,9 +2111,8 @@ index b0638e1..e01a98d 100644
 +#endif
 +#ifdef FD_WDDM
 +   int64_t start = pctx && timeout ? fd_wddm_trace_begin() : 0;
-+#endif
-+   int ret = fd_pipe_wait_timeout(fence->pipe, fence->fence, timeout);
-+#ifdef FD_WDDM
++   int ret = fd_pipe_wait_timeout_tagged(fence->pipe, fence->fence, timeout,
++                                          pctx ? FD_EVT_WAIT_CTX : FD_EVT_WAIT_NOCTX);
 +   if (start)
 +      fd_wddm_trace_end(FD_WDDM_CLIENT, start);
 +   if (ret && (ret != -ETIMEDOUT ||
@@ -2031,13 +2125,15 @@ index b0638e1..e01a98d 100644
 +                pctx ? "context" : "present", (unsigned long long)timeout,
 +                fence->fence->ufence, fence->fence->kfence, fence->fence->submit_error, ret);
 +   }
++#else
++   int ret = fd_pipe_wait_timeout(fence->pipe, fence->fence, timeout);
 +#endif
 +   return ret == 0;
  }
  
  /* ctx may be NULL for fences created from the screen.  Such a fence holds a
 diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
-index accf366..9f3629c 100644
+index accf366..4664cde 100644
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.c
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
 @@ -731,6 +731,10 @@ flush_ring(struct fd_batch *batch)
@@ -2061,7 +2157,7 @@ index accf366..9f3629c 100644
 
     if (batch->nondraw) {
        DBG("%p: rendering non-draw", batch);
-@@ -846,6 +853,44 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+@@ -846,6 +853,67 @@ fd_gmem_render_tiles(struct fd_batch *batch)
        ctx->stats.batch_gmem++;
     }
 
@@ -2087,10 +2183,33 @@ index accf366..9f3629c 100644
 +            fd_wddm_count(FD_EVT_GM_MANY);
 +         if (batch->num_draws < 5)
 +            fd_wddm_count(FD_EVT_GM_SMALL);
++         if (!batch->num_draws)
++            fd_wddm_count(FD_EVT_GM_ZERO);
++         else if (batch->num_draws < 5 && (batch->resolve & PIPE_CLEAR_DEPTH))
++            fd_wddm_count(FD_EVT_GM_ZSMALL);
++         if (batch->cleared & PIPE_CLEAR_DEPTH)
++            fd_wddm_count(FD_EVT_GM_ZCLEAR);
++         if (batch->restore & PIPE_CLEAR_DEPTH)
++            fd_wddm_count(FD_EVT_GM_ZRESTORE);
++
++         /* Keep the original union for comparison with earlier runs. */
 +         if (pfb->nr_cbufs != 1 || pfb->samples > 1 ||
 +             (batch->gmem_reason & (FD_GMEM_FB_READ | FD_GMEM_STENCIL_ENABLED |
-+                                    FD_GMEM_LOGICOP_ENABLED)))
++                                    FD_GMEM_LOGICOP_ENABLED))) {
 +            fd_wddm_count(FD_EVT_GM_OTHER);
++            if (pfb->nr_cbufs > 1)
++               fd_wddm_count(FD_EVT_GM_MRT);
++            if (!pfb->nr_cbufs)
++               fd_wddm_count(FD_EVT_GM_NOCOLOR);
++            if (batch->gmem_reason & FD_GMEM_FB_READ)
++               fd_wddm_count(FD_EVT_GM_FBREAD);
++            if (batch->gmem_reason & FD_GMEM_STENCIL_ENABLED)
++               fd_wddm_count(FD_EVT_GM_STENCIL);
++            if (batch->gmem_reason & FD_GMEM_LOGICOP_ENABLED)
++               fd_wddm_count(FD_EVT_GM_LOGICOP);
++            if (pfb->samples > 1)
++               fd_wddm_count(FD_EVT_GM_MSAA);
++         }
 +      }
 +      /* Classify color attachment zero separately from the render path.
 +       * A transfer blit can instead appear as a nondraw batch. */
@@ -2123,7 +2242,7 @@ index 9dd20fa..98d3a26 100644
     fd_screen_unlock(batch->ctx->screen);
 
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
-index baf584c..3e0a905 100644
+index baf584c..de52bf9 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
 @@ -176,11 +176,19 @@ __fd_resource_wait(struct fd_context *ctx, struct fd_resource *rsc, unsigned op,
@@ -2449,7 +2568,7 @@ index baf584c..3e0a905 100644
 +      };
 +      _Static_assert(sizeof(ubwc_meta) == 48, "UBW4 metadata wire size");
 +      fd_bo_set_metadata(rsc->bo, &ubwc_meta, sizeof(ubwc_meta));
-+      rsc->bo->wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", true);
++      rsc->bo->wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", false);
 +      *name = gem;
 +      *pitch = pix_pitch;
 +      *size = total_bytes;
@@ -2470,7 +2589,7 @@ index baf584c..3e0a905 100644
 +       fd_bo_get_name(rsc->bo, &gem) || !gem)
 +      return false;
 +
-+   rsc->bo->wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", true);
++   rsc->bo->wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", false);
 +   *name = gem;
 +   *pitch = stride;
 +   *size = bytes;
