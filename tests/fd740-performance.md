@@ -14,6 +14,8 @@ Collect FPS with tracing off, then repeat with `TOPAZ_ESCLOG=1` for diagnosis.
 | `A740_FD_MERGE_WGL` | 0 | Set to 1 to let private DXGI slots share a submit until the explicit producer flush |
 | `A740_FD_CLEAR_SYSMEM` | 0 | Set to 1 to try A7xx zero-draw full depth clears in SYSMEM, optionally with color zero |
 | `A740_FD_BANDWIDTH` | 1 | Additional SYSMEM decisions using completed sample counts |
+| `A740_FD_Z32_UBWC` | 1 | UBWC for private A740 Z32F textures |
+| `A740_FD_Z32_LRZ` | 1 | LRZ for the same textures, independent of UBWC |
 | `A740_FD_THREADED_SUBMIT` | 1 | WGL flush time, client waits and presenter backpressure with one MSM worker and eight queue slots |
 | `A740_FD_TC` | 0 | Experimental Gallium threaded context in place of GLThread. Requires `GALLIUM_THREAD` enabled |
 | `A740_FD_SMALLPASS_SYSMEM` | 1 | Set to 0 to disable the cleared-pass shortcut |
@@ -179,6 +181,37 @@ clear comparison. Repeat the Zink control and visual checks below.
   LRZ for at least one draw. `at_z32` counts Z32F views with or without
   stencil and `at_z24s8` counts packed Z24S8. These counts overlap.
   Check scenes with occlusion queries and resize for depth artifacts.
+
+## Round 8 on WIN-SHENG
+
+Run real Minecraft 26.3 with the Round 8 native DLL and a fresh process for
+each pair. Use the same world, route, render distance and presentation settings.
+Keep `A740_FD_MERGE_WGL=0`, `A740_FD_CLEAR_SYSMEM=0`, `A740_FD_BANDWIDTH=1`
+and leave `FD_MESA_DEBUG` unset. Repeat at 3048×2032 fullscreen and
+1920×1080 windowed. Use the same warmup and measurement windows for every run.
+
+| Run | `A740_FD_Z32_UBWC` | `A740_FD_Z32_LRZ` | Expected allocation events for eligible Z32F |
+| --- | --- | --- | --- |
+| 00 | 0 | 0 | Neither |
+| 10 | 1 | 0 | `z32_ubwc_alloc` |
+| 01 | 0 | 1 | `z32_lrz_alloc` |
+| 11 | 1 | 1 | Both |
+
+With `TOPAZ_ESCLOG=1`, retain startup and resize logs for allocations.
+Zero counters are omitted. Check steady-state FPS, frame times, 46/47 and
+`at_fence_seen`. A matching compressed depth copy should increment
+`z32_copy_native` without a `z32_demote`. Incompatible views and late exports
+can demote. `lrz_draw_valid` counts Z32 draw calls with LRZ enabled,
+`lrz_draw_write` counts the write-enabled subset, and `lrz_inval_copy` counts
+valid-to-invalid transitions from copies or blits. Multi-draw counts once.
+The older `at_z32` includes combined depth/stencil views.
+
+Compare terrain occlusion, water, translucent objects and the HUD before
+and after resize. Stop on missing geometry, flicker, GPU faults or stalls
+and restart at 00. For LRZ artifacts repeat the failing pair with
+`FD_MESA_DEBUG=nolrzfc` to isolate fast clears. Check both normal and
+reversed depth, direction changes, depth copies and readback. Only full
+0.0 and 1.0 clears revalidate Z32 LRZ.
 
 ## Round 6 on WIN-SHENG
 

@@ -1785,6 +1785,9 @@ esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
          "bw_rej_half", "bw_rej_ops", "bw_rej_discount",
          "bw_rej_bytes", "clear_rej_fast", "clear_rej_mask",
          "clear_rej_fb", "clear_rej_format", "clear_rej_partial",
+         "z32_ubwc_alloc", "z32_demote", "z32_copy_native",
+         "z32_lrz_alloc", "lrz_draw_valid", "lrz_draw_write",
+         "lrz_inval_copy",
       };
       _Static_assert(sizeof(event_names) / sizeof(event_names[0]) == FD_EVT_COUNT, "event names");
       for (unsigned i = 0; i < FD_EVT_COUNT; i++) {

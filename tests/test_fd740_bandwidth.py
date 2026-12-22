@@ -80,6 +80,8 @@ static void classify(struct fd_batch *batch, bool sysmem) {
                         " sys_clear=1 sys_clear_zonly=1"
                         " at_z_ubwc=1 at_z_lrz=1 at_z32=1 at_z24s8=1"
                         " bw_rej_screen=1 clear_rej_partial=1"
+                        " z32_ubwc_alloc=1 z32_demote=1 z32_copy_native=1 z32_lrz_alloc=1"
+                        " lrz_draw_valid=1 lrz_draw_write=1 lrz_inval_copy=1"
                         " kick_frame=1 sys_bw=1 at_fence_seen=2 at_processed=2")
             assert result.stderr == (expected if mode == "1" else ""), result.stderr
 
@@ -515,6 +517,8 @@ static void test_counters(void) {
    classify(&b, false);
    b.bypass_event = FD_EVT_SYS_CLEAR;
    classify(&b, true);
+   for (unsigned i = FD_EVT_Z32_UBWC_ALLOC; i <= FD_EVT_LRZ_INVAL_COPY; ++i)
+      fd_wddm_count(i);
    dump();
    dump();
 }

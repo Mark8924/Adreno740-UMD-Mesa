@@ -1123,7 +1123,7 @@ index 29ec5b1..ae71052 100644
     }
 
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
-index 0ef43d9..08cae9a 100644
+index 0ef43d9..8d9c383 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
 @@ -435,6 +435,10 @@ emit_blit_buffer_dst(fd_ncrb<CHIP> &ncrb, struct fd_resource *dst,
@@ -1203,7 +1203,58 @@ index 0ef43d9..08cae9a 100644
 
           ncrb.add(GRAS_A2D_SRC_XMIN(CHIP, sshift));
           ncrb.add(GRAS_A2D_SRC_XMAX(CHIP, sshift + w - 1));
-@@ -1068,6 +1089,9 @@ fd6_clear_buffer(struct pipe_context *pctx,
+@@ -914,7 +935,8 @@ emit_clear_color(fd_ncrb<CHIP> &ncrb, enum pipe_format pfmt,
+
+ template <chip CHIP>
+ static void
+-clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz, double depth)
++clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz,
++                double depth, unsigned offset)
+ {
+    fd_ncrb<CHIP> ncrb(cs, 15);
+
+@@ -924,7 +946,7 @@ clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz, double
+       .y = zsbuf->lrz_layout.lrz_height * zsbuf->b.b.array_size - 1,
+    ));
+
+-   union pipe_color_union clear_color = { .f = {depth} };
++   union pipe_color_union clear_color = { .f = {(float)depth} };
+
+    emit_clear_color<CHIP>(ncrb, PIPE_FORMAT_Z16_UNORM, &clear_color);
+    emit_blit_setup<CHIP>(ncrb, PIPE_FORMAT_Z16_UNORM, {.color = &clear_color});
+@@ -934,7 +956,7 @@ clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz, double
+       .tile_mode = TILE6_LINEAR,
+       .color_swap = WZYX,
+    ));
+-   ncrb.add(A6XX_RB_A2D_DEST_BUFFER_BASE(.bo = lrz));
++   ncrb.add(A6XX_RB_A2D_DEST_BUFFER_BASE(.bo = lrz, .bo_offset = offset));
+    ncrb.add(A6XX_RB_A2D_DEST_BUFFER_PITCH(zsbuf->lrz_layout.lrz_pitch * 2));
+ }
+
+@@ -949,14 +971,15 @@ fd6_clear_lrz(fd_cs &cs, struct fd_resource *zsbuf,
+       fprintf(stderr, "\n");
+    }
+
+-   clear_lrz_setup<CHIP>(cs, zsbuf, lrz, depth);
+-
+-   /*
+-    * Blit command:
++   /* Match tu6_clear_lrz for Z32 when FC is disabled or incomplete.
++    * A7xx has two LRZ buffers, both storing 16-bit bounds.
+     */
+-
+-   fd_pkt7(cs, CP_BLIT, 1)
+-      .add(CP_BLIT_0(.op = BLIT_OP_SCALE));
++   bool z32 = CHIP == A7XX && zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT;
++   for (unsigned i = 0; i < (z32 ? 2u : 1u); i++) {
++      clear_lrz_setup<CHIP>(cs, zsbuf, lrz, depth, i * zsbuf->lrz_layout.lrz_buffer_size);
++      fd_pkt7(cs, CP_BLIT, 1)
++         .add(CP_BLIT_0(.op = BLIT_OP_SCALE));
++   }
+ }
+ FD_GENX(fd6_clear_lrz);
+
+@@ -1068,6 +1091,9 @@ fd6_clear_buffer(struct pipe_context *pctx,
     struct fd_batch *batch = fd_bc_alloc_batch(ctx, true);
     fd_cs cs(batch->draw);
 
@@ -1213,7 +1264,16 @@ index 0ef43d9..08cae9a 100644
     fd_screen_lock(ctx->screen);
     fd_batch_resource_write(batch, rsc);
     fd_screen_unlock(ctx->screen);
-@@ -1392,6 +1416,58 @@ fd6_resolve_tile(struct fd_batch *batch, fd_cs &cs, uint32_t base,
+@@ -1208,7 +1234,7 @@ fd6_clear_texture(struct pipe_context *pctx, struct pipe_resource *prsc,
+       return;
+    }
+
+-   union pipe_color_union color;
++   union pipe_color_union color = {};
+
+    if (util_format_is_depth_or_stencil(prsc->format)) {
+       const struct util_format_description *desc =
+@@ -1392,6 +1418,58 @@ fd6_resolve_tile(struct fd_batch *batch, fd_cs &cs, uint32_t base,
  }
  FD_GENX(fd6_resolve_tile);
 
@@ -1272,7 +1332,7 @@ index 0ef43d9..08cae9a 100644
  template <chip CHIP>
  static bool
  handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
-@@ -1410,13 +1486,42 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+@@ -1410,13 +1488,42 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
     fd6_validate_format(ctx, src, info->src.format);
     fd6_validate_format(ctx, dst, info->dst.format);
 
@@ -1316,7 +1376,7 @@ index 0ef43d9..08cae9a 100644
     fd_screen_unlock(ctx->screen);
 
     assert(!batch->flushed);
-@@ -1458,7 +1563,17 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+@@ -1458,7 +1565,17 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
                            FD6_FLUSH_CACHE |
                            FD6_WAIT_FOR_IDLE);
 
@@ -1335,6 +1395,29 @@ index 0ef43d9..08cae9a 100644
     fd_batch_reference(&batch, NULL);
 
     /* Acc query state will have been dirtied by our fd_batch_update_queries, so
+@@ -1550,6 +1667,22 @@ handle_zs_blit(struct fd_context *ctx,
+    case PIPE_FORMAT_Z32_FLOAT:
+       assert(info->mask == PIPE_MASK_Z);
+       blit.mask = PIPE_MASK_R;
++#ifdef FD_WDDM
++      /* Either end can be the compressed image, including the old BO
++       * during uncompress. Reinterpreting it as UINT would demote again.
++       * Only A2D uses the red mask. Keep the depth mask for u_blitter.
++       */
++      if (info->dst.format == PIPE_FORMAT_Z32_FLOAT &&
++          src->b.b.format == PIPE_FORMAT_Z32_FLOAT &&
++          dst->b.b.format == PIPE_FORMAT_Z32_FLOAT &&
++          (src->layout.ubwc || dst->layout.ubwc)) {
++         blit.sample0_only = true;
++         if (!handle_rgba_blit<CHIP>(ctx, &blit))
++            return fd_blitter_blit(ctx, info);
++         fd_wddm_count(FD_EVT_Z32_COPY_NATIVE);
++         return true;
++      }
++#endif
+       blit.src.format = PIPE_FORMAT_R32_UINT;
+       blit.dst.format = PIPE_FORMAT_R32_UINT;
+       blit.sample0_only = true;
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_context.h b/src/gallium/drivers/freedreno/a6xx/fd6_context.h
 index e27d81a..ec4209b 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_context.h
@@ -1360,8 +1443,125 @@ index e27d81a..ec4209b 100644
        };
        uint32_t val : 8;
     };
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+index d9840c0..c1d3690 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -471,9 +471,25 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       }
+    }
+
++#ifdef FD_WDDM
++   struct pipe_surface *zs = &ctx->batch->framebuffer.zsbuf;
++   /* A copy or map can invalidate LRZ without changing the bound ZSA. */
++   bool z32 = zs->texture && zs->format == PIPE_FORMAT_Z32_FLOAT;
++   if (z32 && (fd6_ctx->last.lrz.enable || fd6_ctx->last.lrz.test) &&
++       !fd_resource(zs->texture)->lrz_valid)
++      emit.dirty_groups |= BIT(FD6_GROUP_LRZ);
++#endif
+    if (emit.dirty_groups)
+       fd6_emit_3d_state<PIPELINE, CHIP>(cs, &emit);
+
++#ifdef FD_WDDM
++   if (z32 && fd6_ctx->last.lrz.enable && fd_wddm_trace_enabled()) {
++      fd_wddm_count(FD_EVT_LRZ_DRAW_VALID);
++      if (fd6_ctx->last.lrz.write)
++         fd_wddm_count(FD_EVT_LRZ_DRAW_WRITE);
++   }
++#endif
++
+    /* All known firmware versions do not wait for WFI's with CP_DRAW_AUTO.
+     * Plus, for the common case where the counter buffer is written by
+     * vkCmdEndTransformFeedback, we need to wait for the CP_WAIT_MEM_WRITES to
+@@ -611,7 +627,7 @@ fd6_update_draw(struct fd_context *ctx)
+ }
+
+ static bool
+-do_lrz_clear(struct fd_context *ctx, enum fd_buffer_mask buffers)
++do_lrz_clear(struct fd_context *ctx, enum fd_buffer_mask buffers, double depth)
+ {
+    struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+
+@@ -620,7 +636,18 @@ do_lrz_clear(struct fd_context *ctx, enum fd_buffer_mask buffers)
+
+    struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
+
+-   return (buffers & FD_BUFFER_DEPTH) && zsbuf->lrz;
++   if (!(buffers & FD_BUFFER_DEPTH) || !zsbuf->lrz)
++      return false;
++
++   /* Only full, exactly representable clears seed Z32 LRZ. A smaller
++    * framebuffer leaves real depth outside its bounds untouched.
++    */
++   if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT)
++      return !zsbuf->b.is_shared && pfb->zsbuf.format == PIPE_FORMAT_Z32_FLOAT &&
++             pfb->width == zsbuf->b.b.width0 && pfb->height == zsbuf->b.b.height0 &&
++             pfb->samples <= 1 && (depth == 0.0 || depth == 1.0);
++
++   return true;
+ }
+
+ static bool
+@@ -631,6 +658,7 @@ fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+    struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+    struct fd_batch_subpass *subpass = ctx->batch->subpass;
+    unsigned color_buffers = buffers >> 2;
++   bool clear_lrz = do_lrz_clear(ctx, buffers, depth);
+
+    if (pfb->samples > 1) {
+       /* we need to do multisample clear on 3d pipe, so fallback to u_blitter.
+@@ -647,7 +675,7 @@ fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+       /* If we won't be able to do any fast-clears, avoid pointlessly
+        * splitting out a new subpass:
+        */
+-      if (pfb->samples > 1 && !do_lrz_clear(ctx, buffers))
++      if (pfb->samples > 1 && !clear_lrz)
+          return true;
+
+       subpass = fd_batch_create_subpass(ctx->batch);
+@@ -657,20 +685,32 @@ fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+        * new pass.  Otherwise unconditional writes to the depth buffer
+        * would cause LRZ state to be invalid.
+        */
+-      if (do_lrz_clear(ctx, buffers)) {
++      if (clear_lrz) {
+          struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
+-
+-         fd_bo_del(subpass->lrz);
+-         subpass->lrz = fd_bo_new(ctx->screen->dev, fd_bo_size(zsbuf->lrz),
+-                                  FD_BO_NOMAP, "lrz");
+-         fd_bo_del(zsbuf->lrz);
+-         zsbuf->lrz = fd_bo_ref(subpass->lrz);
++         struct fd_bo *bo = fd_bo_new(ctx->screen->dev, fd_bo_size(zsbuf->lrz),
++                                       FD_BO_NOMAP, "lrz");
++         if (bo) {
++            fd_bo_del(subpass->lrz);
++            subpass->lrz = bo;
++            fd_bo_del(zsbuf->lrz);
++            zsbuf->lrz = fd_bo_ref(bo);
++         } else {
++            clear_lrz = false;
++         }
+       }
+    }
+
+-   if (do_lrz_clear(ctx, buffers)) {
++   if (!clear_lrz && (buffers & FD_BUFFER_DEPTH) && pfb->zsbuf.texture &&
++       fd_resource(pfb->zsbuf.texture)->lrz) {
++      fd_resource(pfb->zsbuf.texture)->lrz_valid = false;
++      subpass->fast_cleared &= ~FD_BUFFER_LRZ;
++   }
++
++   if (clear_lrz) {
+       struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
+
++      if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT)
++         ctx->gen_dirty |= BIT(FD6_GROUP_LRZ);
+       zsbuf->lrz_valid = true;
+       zsbuf->lrz_direction = FD_LRZ_UNKNOWN;
+       subpass->clear_depth = depth;
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
-index e5ce65a..90efb86 100644
+index e5ce65a..f25eb65 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 @@ -79,7 +79,7 @@ static enum a6xx_ztest_mode
@@ -1373,16 +1573,22 @@ index e5ce65a..90efb86 100644
 
     struct fd_context *ctx = emit->ctx;
     struct fd6_zsa_stateobj *zsa = fd6_zsa_stateobj(ctx->zsa);
-@@ -213,7 +213,7 @@ compute_lrz_state(struct fd6_emit *emit) assert_dt
+@@ -212,8 +212,12 @@ compute_lrz_state(struct fd6_emit *emit) assert_dt
+     * of direction, it is possible to increase/decrease the z value
      * to the point where the overly-conservative test is incorrect.
      */
-    if (zsa->base.depth_writemask) {
+-   if (zsa->base.depth_writemask) {
 -      rsc->lrz_direction = lrz.direction;
++   /* A disabled depth test can still have a write mask. It must not
++    * erase the direction of earlier Z32 writes before a reversal.
++    */
++   if (zsa->base.depth_writemask &&
++       (rsc->b.b.format != PIPE_FORMAT_Z32_FLOAT || zsa->base.depth_enabled)) {
 +      rsc->lrz_direction = (enum fd_lrz_direction)lrz.direction;
     }
 
     return lrz;
-@@ -226,6 +226,9 @@ build_lrz(struct fd6_emit *emit) assert_dt
+@@ -226,6 +230,9 @@ build_lrz(struct fd6_emit *emit) assert_dt
     struct fd_context *ctx = emit->ctx;
     struct fd6_context *fd6_ctx = fd6_context(ctx);
     struct fd6_lrz_state lrz = compute_lrz_state(emit);
@@ -1392,7 +1598,7 @@ index e5ce65a..90efb86 100644
 
     /* If the LRZ state has not changed, we can skip the emit: */
     if (!ctx->last.dirty && (fd6_ctx->last.lrz.val == lrz.val))
-@@ -246,8 +249,8 @@ build_lrz(struct fd6_emit *emit) assert_dt
+@@ -246,8 +253,8 @@ build_lrz(struct fd6_emit *emit) assert_dt
                 .disable_on_wrong_dir = false,  /* a6xx only */
        ))
        .add(A6XX_RB_LRZ_CNTL(.enable = lrz.enable, ))
@@ -1403,7 +1609,7 @@ index e5ce65a..90efb86 100644
 
     return crb;
  }
-@@ -631,6 +634,17 @@ fd6_emit_3d_state(fd_cs &cs, struct fd6_emit *emit)
+@@ -631,6 +638,17 @@ fd6_emit_3d_state(fd_cs &cs, struct fd6_emit *emit)
           fd6_state_take_group(&emit->state, state, FD6_GROUP_PROG_FB_RAST);
           break;
        case FD6_GROUP_BLEND:
@@ -1450,10 +1656,37 @@ index 52eaf13..bde9098 100644
 
  template <chip CHIP>
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
-index b1a3490..3dd7add 100644
+index b1a3490..ec0e0d2 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
-@@ -867,6 +867,19 @@ check_vsc_overflow(struct fd_context *ctx)
+@@ -299,6 +299,8 @@ lrzfc_enabled(struct fd_resource *zsbuf)
+ {
+    if ((CHIP < A7XX) || FD_DBG(NOLRZFC) || !zsbuf)
+       return false;
++   if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT && !zsbuf->lrz_layout.lrz_fc_size)
++      return false;
+    return fdl6_lrz_fc_fully_covered(&zsbuf->lrz_layout);
+ }
+
+@@ -418,6 +420,8 @@ emit_lrz_clears(struct fd_batch *batch)
+             .add(GRAS_LRZ_DEPTH_CLEAR(CHIP, subpass->clear_depth));
+          fd6_event_write<CHIP>(ctx, cs, FD_LRZ_CLEAR);
+       } else {
++         if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT)
++            fd_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
+          fd6_clear_lrz<CHIP>(cs, zsbuf, subpass->lrz, subpass->clear_depth);
+       }
+
+@@ -440,6 +444,8 @@ emit_lrz_clears(struct fd_batch *batch)
+       fd6_emit_flushes<CHIP>(batch->ctx, cs,
+                              FD6_FLUSH_CCU_COLOR |
+                              FD6_INVALIDATE_CACHE);
++      if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT && !lrzfc_enabled<CHIP>(zsbuf))
++         fd_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
+    }
+ }
+
+@@ -867,6 +873,19 @@ check_vsc_overflow(struct fd_context *ctx)
     }
  }
 
@@ -1473,7 +1706,7 @@ index b1a3490..3dd7add 100644
  template <chip CHIP>
  static void
  emit_common_init(fd_cs &cs, struct fd_batch *batch)
-@@ -896,14 +909,12 @@ emit_common_init(fd_cs &cs, struct fd_batch *batch)
+@@ -896,14 +915,12 @@ emit_common_init(fd_cs &cs, struct fd_batch *batch)
           fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_DEPTH);
        }
     } else {
@@ -1494,7 +1727,7 @@ index b1a3490..3dd7add 100644
     }
  }
 
-@@ -935,16 +946,10 @@ emit_common_fini(fd_cs &cs, struct fd_batch *batch)
+@@ -935,16 +952,10 @@ emit_common_fini(fd_cs &cs, struct fd_batch *batch)
        fd_pkt4(cs, 1)
           .add(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
 
@@ -1535,6 +1768,78 @@ index bf196aa..402c393 100644
        fd_pkt7(cs, CP_EVENT_WRITE7, 3)
           .add(CP_EVENT_WRITE7_0(
              .event = ZPASS_DONE,
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+index 9057883..e3bc433 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -141,6 +141,12 @@ valid_ubwc_format_cast(struct fd_resource *rsc, enum pipe_format format)
+
+    assert(rsc->layout.ubwc);
+
++   /* Matching Z32 was already accepted by fd6_check_valid_format.
++    * Don't extend the packed depth or generic color exceptions to it.
++    */
++   if (orig_format == PIPE_FORMAT_Z32_FLOAT)
++      return format == orig_format;
++
+    /* Special case "casting" format in hw: */
+    if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8)
+       return true;
+@@ -261,6 +267,26 @@ fd6_layout_multiplanar_resource(struct fd_resource *y_rsc,
+                                                   uv_prsc->last_level + 1);
+ }
+
++#ifdef FD_WDDM
++DEBUG_GET_ONCE_BOOL_OPTION(fd_z32_ubwc, "A740_FD_Z32_UBWC", true)
++DEBUG_GET_ONCE_BOOL_OPTION(fd_z32_lrz, "A740_FD_Z32_LRZ", true)
++
++static bool
++a740_plain_z32(struct fd_resource *rsc)
++{
++   const struct pipe_resource *p = &rsc->b.b;
++   const struct fd_screen *screen = fd_screen(p->screen);
++   return p->format == PIPE_FORMAT_Z32_FLOAT && (p->flags & FD_RESOURCE_PLAIN_Z32) &&
++          screen->gpu_id == 740 && screen->gen == 7 && !rsc->b.is_shared &&
++          !(p->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
++                       PIPE_BIND_LINEAR | PIPE_BIND_USE_FRONT_RENDERING)) &&
++          !(p->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
++          p->usage != PIPE_USAGE_STAGING && p->target == PIPE_TEXTURE_2D &&
++          p->array_size == 1 && !p->last_level &&
++          p->nr_samples <= 1 && p->nr_storage_samples <= 1;
++}
++#endif
++
+ template <chip CHIP>
+ static uint32_t
+ fd6_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
+@@ -275,14 +301,25 @@ fd6_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
+    if (type == FD_LAYOUT_UBWC)
+       ubwc = true;
+
+-   if (ubwc && !ok_ubwc_format(prsc->screen, prsc->format, prsc->nr_samples))
++   bool z32_ubwc = false, z32_lrz = false;
++#ifdef FD_WDDM
++   /* Allocation only. Keep modifier queries, imports and casts unchanged. */
++   if (CHIP == A7XX && a740_plain_z32(rsc)) {
++      z32_ubwc = !screen->info->props.broken_ds_ubwc_quirk &&
++                 debug_get_option_fd_z32_ubwc();
++      z32_lrz = debug_get_option_fd_z32_lrz();
++   }
++#endif
++   if (ubwc && !z32_ubwc &&
++       !ok_ubwc_format(prsc->screen, prsc->format, prsc->nr_samples))
+       ubwc = false;
+
+    struct fdl_image_params params = fd_image_params(prsc, ubwc, tile_mode, 0);
+
+    fdl6_layout_image(&rsc->layout, screen->info, &params, NULL);
+
+-   if (!FD_DBG(NOLRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
++   if (!FD_DBG(NOLRZ) && has_depth(prsc->format) &&
++       (!is_z32(prsc->format) || z32_lrz))
+       setup_lrz<CHIP>(rsc);
+
+    return rsc->layout.size;
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
 index aa8bf9a..6fdf210 100644
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
@@ -2002,15 +2307,18 @@ index a667717..9f208dd 100644
     uint64_t samples_passed;
  };
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
-index 0c3c39e..5b4bf4b 100644
+index 0c3c39e..7b90a20 100644
 --- a/src/gallium/drivers/freedreno/freedreno_batch.c
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.c
-@@ -530,6 +530,9 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
+@@ -530,6 +530,12 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
      */
     rsc->valid = true;
 
 +#ifdef FD_WDDM
 +   rsc->gpu_written = true;
++   /* Nondraw writes include A2D blits, texture clears and compute. */
++   if (batch->nondraw)
++      fd_invalidate_z32_lrz(rsc, false);
 +#endif
     rsc->track->executed_barriers = 0;
 
@@ -2050,7 +2358,7 @@ index 994b60c..c87caee 100644
     /* At submit time, once we've decided that this batch will use GMEM
      * rendering, the appropriate gmem state is looked up:
 diff --git a/src/gallium/drivers/freedreno/freedreno_blitter.c b/src/gallium/drivers/freedreno/freedreno_blitter.c
-index cf66d33..4a2eb5b 100644
+index cf66d33..203a9a5 100644
 --- a/src/gallium/drivers/freedreno/freedreno_blitter.c
 +++ b/src/gallium/drivers/freedreno/freedreno_blitter.c
 @@ -138,7 +138,7 @@ fd_blitter_prep(struct fd_context *ctx, const struct pipe_blit_info *info)
@@ -2062,7 +2370,17 @@ index cf66d33..4a2eb5b 100644
 
     DBG_BLIT(info, NULL);
 
-@@ -469,7 +469,7 @@ fd_blitter_pipe_copy_region(struct fd_context *ctx, struct pipe_resource *dst,
+@@ -430,6 +430,9 @@ fd_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
+    if (info.render_condition_enable && !fd_render_condition_check(pctx))
+       return true;
+
++#ifdef FD_WDDM
++   fd_invalidate_z32_lrz(fd_resource(info.dst.resource), true);
++#endif
+    if (ctx->blit && ctx->blit(ctx, &info))
+       return true;
+
+@@ -469,7 +472,7 @@ fd_blitter_pipe_copy_region(struct fd_context *ctx, struct pipe_resource *dst,
 
     if (src == dst) {
        struct pipe_context *pctx = &ctx->base;
@@ -2071,6 +2389,16 @@ index cf66d33..4a2eb5b 100644
     }
 
     /* TODO we could invalidate if dst box covers dst level fully. */
+@@ -493,6 +496,9 @@ fd_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
+ {
+    struct fd_context *ctx = fd_context(pctx);
+
++#ifdef FD_WDDM
++   fd_invalidate_z32_lrz(fd_resource(dst), true);
++#endif
+    /* The blitter path handles compressed formats only if src and dst format
+     * match, in other cases just fall back to sw:
+     */
 diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
 index e642299..0555f9e 100644
 --- a/src/gallium/drivers/freedreno/freedreno_context.c
@@ -2226,7 +2554,7 @@ index e642299..0555f9e 100644
           .unsynchronized_get_device_reset_status = true,
           .unsynchronized_create_fence_fd = true,
 diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
-index ac7d2d4..a10b7b8 100644
+index ac7d2d4..0baa27f 100644
 --- a/src/gallium/drivers/freedreno/freedreno_draw.c
 +++ b/src/gallium/drivers/freedreno/freedreno_draw.c
 @@ -13,6 +13,7 @@
@@ -2237,7 +2565,43 @@ index ac7d2d4..a10b7b8 100644
 
  #include "freedreno_blitter.h"
  #include "freedreno_context.h"
-@@ -321,6 +322,136 @@ needs_indirect_barrier(struct fd_batch *batch, struct pipe_resource *prsc)
+@@ -47,6 +48,17 @@ resource_written(struct fd_batch *batch, struct pipe_resource *prsc) assert_dt
+    fd_batch_resource_write(batch, fd_resource(prsc));
+ }
+
++/* Color and image writes can alias a depth resource. */
++static void
++surface_written(struct fd_batch *batch, struct pipe_resource *prsc) assert_dt
++{
++#ifdef FD_WDDM
++   if (prsc)
++      fd_invalidate_z32_lrz(fd_resource(prsc), false);
++#endif
++   resource_written(batch, prsc);
++}
++
+ static void
+ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+ {
+@@ -118,7 +130,7 @@ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+
+          buffers |= PIPE_CLEAR_COLOR0 << i;
+
+-         resource_written(batch, pfb->cbufs[i].texture);
++         surface_written(batch, pfb->cbufs[i].texture);
+       }
+    }
+
+@@ -154,7 +166,7 @@ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+             u_foreach_bit (i, ctx->shaderimg[s].enabled_mask) {
+                struct pipe_image_view *img = &ctx->shaderimg[s].si[i];
+                if (img->access & PIPE_IMAGE_ACCESS_WRITE)
+-                  resource_written(batch, img->resource);
++                  surface_written(batch, img->resource);
+                else
+                   resource_read(batch, img->resource);
+             }
+@@ -321,6 +333,136 @@ needs_indirect_barrier(struct fd_batch *batch, struct pipe_resource *prsc)
     return needs_barrier;
  }
 
@@ -2374,7 +2738,7 @@ index ac7d2d4..a10b7b8 100644
  static void
  fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              unsigned drawid_offset,
-@@ -389,6 +520,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+@@ -389,6 +531,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        pctx->memory_barrier(pctx, PIPE_BARRIER_INDIRECT_BUFFER);
     }
 
@@ -2386,7 +2750,7 @@ index ac7d2d4..a10b7b8 100644
     batch_draw_tracking(batch, info, indirect);
 
     while (unlikely(batch->flushed)) {
-@@ -423,6 +559,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+@@ -423,6 +570,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
     ctx->draw_vbos(ctx, info, drawid_offset, indirect, draws, num_draws, index_offset);
 
@@ -2398,6 +2762,24 @@ index ac7d2d4..a10b7b8 100644
     if (unlikely(ctx->stats_users > 0))
        update_draw_stats(ctx, info, draws, num_draws);
 
+@@ -489,7 +641,7 @@ batch_clear_tracking(struct fd_batch *batch, unsigned buffers) assert_dt
+    if (buffers & PIPE_CLEAR_COLOR)
+       for (unsigned i = 0; i < pfb->nr_cbufs; i++)
+          if (buffers & (PIPE_CLEAR_COLOR0 << i))
+-            resource_written(batch, pfb->cbufs[i].texture);
++            surface_written(batch, pfb->cbufs[i].texture);
+
+    if (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) {
+       resource_written(batch, pfb->zsbuf.texture);
+@@ -626,7 +778,7 @@ fd_launch_grid(struct pipe_context *pctx,
+    u_foreach_bit (i, ctx->shaderimg[MESA_SHADER_COMPUTE].enabled_mask) {
+       struct pipe_image_view *img = &ctx->shaderimg[MESA_SHADER_COMPUTE].si[i];
+       if (img->access & PIPE_IMAGE_ACCESS_WRITE)
+-         resource_written(batch, img->resource);
++         surface_written(batch, img->resource);
+       else
+          resource_read(batch, img->resource);
+    }
 diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
 index b0638e1..fb032c7 100644
 --- a/src/gallium/drivers/freedreno/freedreno_fence.c
@@ -2626,7 +3008,7 @@ index 9dd20fa..98d3a26 100644
     fd_screen_unlock(batch->ctx->screen);
 
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
-index baf584c..de52bf9 100644
+index baf584c..441e1c4 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
 @@ -176,11 +176,19 @@ __fd_resource_wait(struct fd_context *ctx, struct fd_resource *rsc, unsigned op,
@@ -2667,7 +3049,19 @@ index baf584c..de52bf9 100644
     /* Flush any pending batches writing the resource before we go mucking around
      * in its insides.  The blit would immediately cause the batch to be flushed,
      * anyway.
-@@ -535,6 +551,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+@@ -437,6 +453,11 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+    shadow->needs_ubwc_clear = rsc->needs_ubwc_clear;
+    rsc->needs_ubwc_clear = temp;
+
++#ifdef FD_WDDM
++   if (prsc->format == PIPE_FORMAT_Z32_FLOAT && rsc->layout.ubwc && !shadow->layout.ubwc)
++      fd_wddm_count(FD_EVT_Z32_DEMOTE);
++   fd_invalidate_z32_lrz(rsc, false);
++#endif
+    SWAP(rsc->layout, shadow->layout);
+    rsc->seqno = seqno_next_u16(&ctx->screen->rsc_seqno);
+
+@@ -535,6 +556,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
     ctx->in_shadow = false;
 
     pipe_resource_reference(&pshadow, NULL);
@@ -2678,7 +3072,7 @@ index baf584c..de52bf9 100644
 
     return true;
  }
-@@ -728,6 +748,13 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+@@ -728,6 +753,13 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
 
     assert(trans->b.staging == NULL); /* for threaded context only */
 
@@ -2692,7 +3086,7 @@ index baf584c..de52bf9 100644
     /* Don't use pool_transfers_unsync. We are always in the driver
      * thread. Freeing an object into a different pool is allowed.
      */
-@@ -737,6 +764,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+@@ -737,6 +769,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
  static void
  invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
  {
@@ -2704,7 +3098,7 @@ index baf584c..de52bf9 100644
     bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
     unsigned op = translate_usage(usage);
 
-@@ -869,6 +901,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -869,6 +906,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
                       prsc, level, usage, box->width, box->height, box->x, box->y);
     }
 
@@ -2715,7 +3109,7 @@ index baf584c..de52bf9 100644
     if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
        invalidate_resource(rsc, usage);
     } else {
-@@ -902,9 +938,29 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -902,9 +943,29 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
            * the rsc->track is swapped but before the shadow blit completes.
            * I think this scenario only comes up with rusticl.
            */
@@ -2748,7 +3142,7 @@ index baf584c..de52bf9 100644
              needs_flush = busy = false;
              ctx->stats.shadow_uploads++;
           } else {
-@@ -1018,6 +1074,32 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -1018,6 +1079,32 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
        return NULL;
     }
 
@@ -2781,18 +3175,39 @@ index baf584c..de52bf9 100644
     if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) {
        ptrans = slab_zalloc(&ctx->transfer_pool_unsync);
     } else {
-@@ -1103,6 +1185,10 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+@@ -1046,6 +1133,10 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+    }
+
+    if (ret) {
++#ifdef FD_WDDM
++      if (usage & PIPE_MAP_WRITE)
++         fd_invalidate_z32_lrz(rsc, false);
++#endif
+       *pptrans = ptrans;
+    } else {
+       fd_resource_transfer_unmap(pctx, ptrans);
+@@ -1103,6 +1194,20 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
  {
     struct fd_resource *rsc = fd_resource(prsc);
 
 +#ifdef FD_WDDM
++   /* A later export must use a layout the import path can accept. */
++   if (prsc->format == PIPE_FORMAT_Z32_FLOAT && rsc->layout.ubwc) {
++      pctx = threaded_context_unwrap_sync(pctx);
++      struct fd_context *ctx = fd_screen_aux_context_get(pscreen);
++      bool ok = fd_try_shadow_resource(ctx, rsc, 0, NULL, DRM_FORMAT_MOD_QCOM_TILED3);
++      fd_screen_aux_context_put(pscreen);
++      if (!ok)
++         return false;
++   }
++   fd_invalidate_z32_lrz(rsc, false);
 +   /* Any generic export permanently restores implicit synchronization. */
 +   __atomic_store_n(&rsc->bo->wgl_scanout, false, __ATOMIC_RELAXED);
 +#endif
     rsc->b.is_shared = true;
 
     if (prsc->target == PIPE_BUFFER)
-@@ -1500,7 +1586,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
+@@ -1500,7 +1605,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
        assert(handle.type == WINSYS_HANDLE_TYPE_FD);
        rsc = fd_resource(pscreen->resource_from_handle(
           pscreen, tmpl, &handle, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE));
@@ -2801,7 +3216,29 @@ index baf584c..de52bf9 100644
        if (!rsc)
           return NULL;
 
-@@ -1673,7 +1759,13 @@ fd_invalidate_resource(struct pipe_context *pctx,
+@@ -1544,6 +1649,15 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
+    if (!rsc->bo)
+       goto fail;
+
++#ifdef FD_WDDM
++   if (prsc->format == PIPE_FORMAT_Z32_FLOAT) {
++      if (rsc->layout.ubwc)
++         fd_wddm_count(FD_EVT_Z32_UBWC_ALLOC);
++      if (rsc->lrz)
++         fd_wddm_count(FD_EVT_Z32_LRZ_ALLOC);
++   }
++#endif
++
+    if (uv_prsc) {
+       uv_rsc->bo = fd_bo_ref(rsc->bo);
+       prsc->next = uv_prsc;
+@@ -1670,10 +1784,19 @@ fd_invalidate_resource(struct pipe_context *pctx,
+    struct fd_context *ctx = fd_context(pctx);
+    struct fd_resource *rsc = fd_resource(prsc);
+
++#ifdef FD_WDDM
++   fd_invalidate_z32_lrz(rsc, false);
++#endif
     if (prsc->target == PIPE_BUFFER) {
        /* Handle the glInvalidateBufferData() case:
         */
@@ -2815,7 +3252,44 @@ index baf584c..de52bf9 100644
     } else if (rsc->track->write_batch) {
        /* Handle the glInvalidateFramebuffer() case, telling us that
         * we can skip resolve.
-@@ -1889,10 +1981,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
+@@ -1866,12 +1989,36 @@ fd_memobj_destroy(struct pipe_screen *pscreen,
+    free(pmemobj);
+ }
+
++#ifdef FD_WDDM
++static struct pipe_resource *
++fd_wddm_resource_create(struct pipe_screen *pscreen,
++                        const struct pipe_resource *tmpl)
++{
++   /* The vtbl callback sees plain Z32_FLOAT even for Z32_FLOAT_S8X24_UINT.
++    * Tag only original, implicit allocations, never imports or shadows.
++    */
++   if (tmpl->format != PIPE_FORMAT_Z32_FLOAT)
++      return u_transfer_helper_resource_create(pscreen, tmpl);
++
++   struct pipe_resource t = *tmpl;
++   t.flags |= FD_RESOURCE_PLAIN_Z32;
++   struct pipe_resource *prsc = u_transfer_helper_resource_create(pscreen, &t);
++   if (prsc)
++      prsc->flags &= ~FD_RESOURCE_PLAIN_Z32;
++   return prsc;
++}
++#endif
++
+ void
+ fd_resource_screen_init(struct pipe_screen *pscreen)
+ {
+    struct fd_screen *screen = fd_screen(pscreen);
+
++#ifdef FD_WDDM
++   pscreen->resource_create = fd_wddm_resource_create;
++#else
+    pscreen->resource_create = u_transfer_helper_resource_create;
++#endif
+    /* NOTE: u_transfer_helper does not yet support the _with_modifiers()
+     * variant:
+     */
+@@ -1889,10 +2036,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
     if (!screen->layout_resource_for_handle)
        screen->layout_resource_for_handle = fd_layout_resource_for_handle;
 
@@ -2828,7 +3302,7 @@ index baf584c..de52bf9 100644
  }
 
  static void
-@@ -1903,6 +1997,49 @@ fd_blit_pipe(struct pipe_context *pctx,
+@@ -1903,6 +2052,49 @@ fd_blit_pipe(struct pipe_context *pctx,
     fd_blit(pctx, blit_info);
  }
 
@@ -2878,7 +3352,7 @@ index baf584c..de52bf9 100644
  void
  fd_resource_context_init(struct pipe_context *pctx)
  {
-@@ -1911,7 +2048,11 @@ fd_resource_context_init(struct pipe_context *pctx)
+@@ -1911,7 +2103,11 @@ fd_resource_context_init(struct pipe_context *pctx)
     pctx->transfer_flush_region = u_transfer_helper_transfer_flush_region;
     pctx->buffer_unmap = u_transfer_helper_transfer_unmap;
     pctx->texture_unmap = u_transfer_helper_transfer_unmap;
@@ -2890,7 +3364,7 @@ index baf584c..de52bf9 100644
     pctx->texture_subdata = u_default_texture_subdata;
     pctx->resource_copy_region = fd_resource_copy_region;
     pctx->blit = fd_blit_pipe;
-@@ -1919,3 +2060,92 @@ fd_resource_context_init(struct pipe_context *pctx)
+@@ -1919,3 +2115,92 @@ fd_resource_context_init(struct pipe_context *pctx)
     pctx->invalidate_resource = fd_invalidate_resource;
     pctx->get_sample_position = u_default_get_sample_position;
  }
@@ -2984,7 +3458,7 @@ index baf584c..de52bf9 100644
 +}
 +#endif
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
-index d3ad635..c65224e 100644
+index d3ad635..31710c6 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.h
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.h
 @@ -100,6 +100,12 @@ fd_resource_tracking_reference(struct fd_resource_tracking **ptr,
@@ -3020,11 +3494,24 @@ index d3ad635..c65224e 100644
     struct fd_bo *lrz;
  };
 
-@@ -202,6 +212,24 @@ fd_resource_plane(struct pipe_resource *prsc, unsigned plane)
+@@ -202,6 +212,37 @@ fd_resource_plane(struct pipe_resource *prsc, unsigned plane)
     return fd_resource(plane_prsc);
  }
 
 +#ifdef FD_WDDM
++/* Creation-only tag, before u_transfer_helper splits Z32F_S8. */
++#define FD_RESOURCE_PLAIN_Z32 PIPE_RESOURCE_FLAG_DRV_PRIV
++
++static inline void
++fd_invalidate_z32_lrz(struct fd_resource *rsc, bool copy)
++{
++   if (rsc->b.b.format == PIPE_FORMAT_Z32_FLOAT && rsc->lrz_valid) {
++      rsc->lrz_valid = false;
++      if (copy)
++         fd_wddm_count(FD_EVT_LRZ_INVAL_COPY);
++   }
++}
++
 +bool fd_stream_snapshots_enabled(void);
 +
 +/* Only the driver thread may read these bytes. A released write_batch
