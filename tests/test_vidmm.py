@@ -19,7 +19,9 @@ def main():
     wddm = parser.parse_args().mesa / "src/freedreno/drm/wddm"
     shim = (wddm / "fd_wddm.c").read_text()
     header = (wddm / "topazgpu_escape.h").read_text()
-    source = STUBS.replace("/* BO */", section(
+    compat = (wddm / "fd_wddm_compat.h").read_text()
+    source = STUBS.replace("/* stages */", section(compat, "enum fd_wddm_stage {", "int64_t fd_wddm_trace_begin"))
+    source = source.replace("/* BO */", section(
         shim, "struct fd_wddm_vidmm_bo {", "struct fd_wddm_lock_entry {"))
     source += section(shim, "static struct fd_wddm_vidmm_bo *\nfd_wddm_vidmm_get(",
                       "static bool\nfd_wddm_vidmm_wait_fence(")
@@ -55,7 +57,7 @@ typedef int NTSTATUS;
 #define FD_WDDM_VIDMM_CHUNKS 2u
 #define FD_WDDM_VIDMM_CHUNK_SZ 64u
 #define FD_WDDM_HANDLE_MAX 128u
-#define FD_WDDM_STAGE_COUNT 16
+/* stages */
 #define MSM_MADV_WILLNEED 0
 #define MSM_MADV_DONTNEED 1
 #define MiB (1024ULL * 1024ULL)

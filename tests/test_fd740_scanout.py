@@ -30,7 +30,7 @@ def main():
     source = source.replace("// retire", section(fb, "   bool retire(", "   LONG current()"))
     source = source.replace("// acquire", section(fb, "bool acquire_back(", "bool present_resource("))
     source = source.replace("// mark", section(ring, "void\nfd_submit_scanout_blit_src(", "static void"))
-    source = source.replace("// source", section(blit, "   /* This fresh nondraw batch", "#endif"))
+    source = source.replace("// source", section(blit, "   /* Scanout always gets a fresh batch", "#endif"))
     source = source.replace("// storage", section(msm, "   struct drm_msm_gem_submit_cmd inline_cmds[",
                                                 "   struct drm_msm_gem_submit_cmd *cmds"))
     source = source.replace("// merge", section(msm, "         /* A prior use", "         fd_submit_append_bo"))
