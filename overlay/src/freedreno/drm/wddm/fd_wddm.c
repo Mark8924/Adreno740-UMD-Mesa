@@ -1644,8 +1644,10 @@ static ULONGLONG esc_t0;
 static int esc_log = -1;
 static SRWLOCK esc_stats_lock = SRWLOCK_INIT;
 
-int64_t
-fd_wddm_trace_begin(void)
+static unsigned events[FD_EVT_COUNT];
+
+static bool
+esc_enabled(void)
 {
    int enabled = __atomic_load_n(&esc_log, __ATOMIC_RELAXED);
    if (enabled < 0) {
@@ -1653,8 +1655,21 @@ fd_wddm_trace_begin(void)
       enabled = e && e[0] == '1';
       __atomic_store_n(&esc_log, enabled, __ATOMIC_RELAXED);
    }
+   return enabled;
+}
+
+void
+fd_wddm_count(enum fd_wddm_event event)
+{
+   if (esc_enabled())
+      __atomic_fetch_add(&events[event], 1, __ATOMIC_RELAXED);
+}
+
+int64_t
+fd_wddm_trace_begin(void)
+{
    LARGE_INTEGER t;
-   return enabled && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
+   return esc_enabled() && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
 }
 
 static void
@@ -1730,6 +1745,21 @@ esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
             fprintf(stderr, " %s", names[i]);
             print_time(&stages[i], us);
          }
+      }
+      static const char *const event_names[] = {
+         "kick_frame", "kick_flush", "kick_wait", "kick_bo",
+         "kick_shared", "kick_limit", "kick_pipe", "kick_fd",
+         "merge_wgl", "copy_start", "copy_join", "copy_source",
+         "copy_draw", "copy_busy", "copy_guard", "gm_clear",
+         "gm_restore", "gm_blend", "gm_depth", "gm_many",
+         "gm_small", "gm_other", "sys_bw",
+         "kick_poll", "kick_fence", "copy_barrier", "gm_zstore", "gm_subhd",
+      };
+      _Static_assert(sizeof(event_names) / sizeof(event_names[0]) == FD_EVT_COUNT, "event names");
+      for (unsigned i = 0; i < FD_EVT_COUNT; i++) {
+         unsigned n = __atomic_exchange_n(&events[i], 0, __ATOMIC_RELAXED);
+         if (n)
+            fprintf(stderr, " %s=%u", event_names[i], n);
       }
       unsigned n = ops[DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT].count;
       if (n)

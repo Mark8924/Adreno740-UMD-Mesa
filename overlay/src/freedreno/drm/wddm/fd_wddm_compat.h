@@ -44,6 +44,21 @@ int fd_wddm_has_scanout_v2(int fd);
 unsigned fd_wddm_wsi_buffer_count(void);
 unsigned fd_wddm_scanout_count(void);
 
+enum fd_wddm_event {
+   FD_EVT_KICK_FRAME, FD_EVT_KICK_FLUSH, FD_EVT_KICK_WAIT,
+   FD_EVT_KICK_BO, FD_EVT_KICK_SHARED, FD_EVT_KICK_LIMIT,
+   FD_EVT_KICK_PIPE, FD_EVT_KICK_FD, FD_EVT_MERGE_WGL,
+   FD_EVT_COPY_START, FD_EVT_COPY_JOIN, FD_EVT_COPY_SOURCE,
+   FD_EVT_COPY_DRAW, FD_EVT_COPY_BUSY, FD_EVT_COPY_GUARD,
+   FD_EVT_GM_CLEAR, FD_EVT_GM_RESTORE, FD_EVT_GM_BLEND,
+   FD_EVT_GM_DEPTH, FD_EVT_GM_MANY, FD_EVT_GM_SMALL,
+   FD_EVT_GM_OTHER, FD_EVT_SYS_BW,
+   FD_EVT_KICK_POLL, FD_EVT_KICK_FENCE, FD_EVT_COPY_BARRIER,
+   FD_EVT_GM_ZSTORE, FD_EVT_GM_SUBHD,
+   FD_EVT_COUNT
+};
+void fd_wddm_count(enum fd_wddm_event event);
+
 /* Optional per-process timings, shared by the two presentation paths. */
 enum fd_wddm_stage {
    FD_WDDM_QUEUE_FULL, FD_WDDM_PRODUCER, FD_WDDM_PRESENT, FD_WDDM_TEARING,

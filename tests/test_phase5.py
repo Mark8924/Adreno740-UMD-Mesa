@@ -24,7 +24,7 @@ def main():
     # A fallthrough to Mesa's history lookup means no small-pass override.
     source = HARNESS.replace("/* option */", section(fd, "DEBUG_GET_ONCE_BOOL_OPTION(", "\n#endif"))
     source = source.replace("/* blend */", section(
-        emit, "         if (ctx->batch->cleared && pfb->nr_cbufs == 1)", "#endif"))
+        emit, "         if (pfb->nr_cbufs == 1)", "#endif"))
     source = source.replace("/* autotune */", section(
         fd, "bool\nfd_autotune_use_bypass(", "   struct fd_batch_history *history = get_history"))
     source = source.replace("/* fields */", section(
@@ -40,7 +40,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "phase5"
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
-                        "-O2", "-x", "c++", "-", "-o", exe], input=source, text=True, check=True)
+                        "-O1", "-fsanitize=address,undefined", "-x", "c++", "-", "-o", exe], input=source, text=True, check=True)
         subprocess.run([exe], check=True)
 
 

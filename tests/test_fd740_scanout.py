@@ -33,7 +33,7 @@ def main():
     source = source.replace("// source", section(blit, "   /* Scanout always gets a fresh batch", "#endif"))
     source = source.replace("// storage", section(msm, "   struct drm_msm_gem_submit_cmd inline_cmds[",
                                                 "   struct drm_msm_gem_submit_cmd *cmds"))
-    source = source.replace("// merge", section(msm, "         /* A prior use", "         fd_submit_append_bo"))
+    source = source.replace("// merge", section(msm, "      /* A certified blit", "         fd_submit_append_bo") + "\n      }")
     source = source.replace("// emit", section(msm, "   for (unsigned i = 0; i < fd_submit->nr_bos;", "   req.bos"))
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "scanout"
@@ -113,6 +113,12 @@ struct Resource {
    bool needs_ubwc_clear, stencil, valid;
    fd_bo *bo;
 };
+unsigned merge(fd_submit *tail, fd_submit *part, unsigned read_only) {
+   auto *fd_submit = tail;
+   auto *fd_deferred_submit = part;
+   // merge
+   return read_only;
+}
 unsigned flags(Resource *src, Resource *dst, fd_bo *prior) {
    fd_submit current{0, 2, {src->bo, dst->bo}}, *fd_submit = &current;
    struct { struct fd_submit *submit; } job{fd_submit}, *batch = &job;
@@ -123,9 +129,8 @@ unsigned flags(Resource *src, Resource *dst, fd_bo *prior) {
 // storage
    static_assert(ARRAY_SIZE(inline_bos) >= 92 && ARRAY_SIZE(inline_cmds) >= 13);
    if (prior) {
-      struct fd_submit prev{0, 1, {prior}}, *fd_deferred_submit = &prev;
-      unsigned i = 0;
-      // merge
+      struct fd_submit prev{0, 1, {prior}};
+      read_only = merge(fd_submit, &prev, read_only);
    }
    auto *submit_bos = inline_bos;
    // emit
@@ -135,6 +140,10 @@ unsigned flags(Resource *src, Resource *dst, fd_bo *prior) {
 int main() {
    slots();
    fd_bo a{9518, 7, FD_BO_SCANOUT}, b{9519, 7, 0}, alias = a;
+   fd_submit part{a.handle, 2, {&a, &b}}, tail{0, 1, {&b}}, writer{0, 1, {&alias}};
+   assert(merge(&tail, &part, 0) == a.handle);
+   assert(merge(&writer, &part, 0) == 0);
+   assert(merge(&tail, &writer, a.handle) == 0);
    Resource src{{{PIPE_BIND_SCANOUT, false}}, {true, false}, false, false, true, &a};
    Resource dst = src;
    dst.bo = &b;

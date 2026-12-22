@@ -11,9 +11,11 @@ Collect FPS with tracing off, then repeat with `TOPAZ_ESCLOG=1` for diagnosis.
 | `A740_FD_WIDE_BLIT` | 1 | Aligned A7xx 16-byte buffer copies in MC2 and MC4 |
 | `A740_FD_STREAM_COMPARE` | 1 | W3 identical and changing vertex data, including a one-byte change at the end |
 | `A740_FD_BATCH_UPLOADS` | 1 | MC2 buffer copies per nondraw batch and command buffers per submit |
+| `A740_FD_MERGE_WGL` | 1 | Let private DXGI slots share a submit until the explicit producer flush |
+| `A740_FD_BANDWIDTH` | 1 | Additional SYSMEM decisions using completed sample counts |
 | `A740_FD_THREADED_SUBMIT` | 1 | WGL flush time, client waits and presenter backpressure with one MSM worker and eight queue slots |
 | `A740_FD_TC` | 0 | Experimental Gallium threaded context in place of GLThread. Requires `GALLIUM_THREAD` enabled |
-| `A740_FD_SMALLPASS_SYSMEM` | 1 | Set to 0 to restore the usual autotuner for eligible small passes |
+| `A740_FD_SMALLPASS_SYSMEM` | 1 | Set to 0 to disable the cleared-pass shortcut |
 | `A740_FD_SYSMEM_MAX_DRAWS` | 8 | Existing small-pass limit, with a hard ceiling of 32 |
 
 For a Round 2 performance baseline, turn off the first three switches
@@ -81,6 +83,56 @@ slots. GPU timestamps are needed to compare GPU execution time.
   In the final TC sample 30 producer waits averaged 31.55 ms and 30
   kernel waits averaged 32.09 ms. These timers overlap. The sample
   alone cannot establish a leak or identify the GPU work responsible.
+
+## Round 4 on WIN-SHENG
+
+Compare steady windows at each resolution. Divide event counts by the
+number of producer waits. The new fields are counts only. Zero fields
+are omitted. Check both the FD and KMD versions when comparing builds.
+
+* **Submit boundaries.** Each `kick_*` counts one detached group. Compare
+  their sum with `46`, allowing for the submit worker crossing a window
+  boundary. `kick_frame` is the end-of-frame flush. `kick_fence` is another
+  fence-returning flush, which can include a shared-context GL sync or a
+  WGL unbind. `kick_flush` is a flush without a returned fence.
+  `kick_poll`, `kick_wait` and `kick_bo` distinguish a zero-time poll,
+  a timed or infinite wait, and an explicit DRM fence flush.
+  `kick_shared`, `kick_fd`, `kick_pipe` and `kick_limit` cover implicit
+  sharing, output fence FDs, pipe changes or pipe flushes, and merge limits.
+  `merge_wgl` counts eligible BO encounters, including those in groups
+  that end for another reason. Compare with `A740_FD_MERGE_WGL=0`.
+* **Copy runs.** Compare `copy_start` and `copy_join` with `buf_blit`.
+  One start and three joins indicate four copies recorded together.
+  Immediate copies report the first rejection. `copy_source` means neither
+  a persistent source nor a private write-staging candidate. `copy_draw`
+  means a draw batch is current. `copy_barrier` means the nondraw slot
+  has a fence or barrier. `copy_busy` covers resource dependencies,
+  another nondraw operation or a discontinuous sequence. `copy_guard`
+  covers alias, sharing, size, query, sync or option restrictions.
+  Framebuffer switches, draws, compute and fresh 2D texture blits end a run.
+* **Render mode.** `gm_*` fields overlap and only count actual GMEM passes.
+  `clear`, `restore`, `blend`, `depth` and `zstore` indicate clears,
+  loads, single-target blending, depth testing and a depth resolve bit.
+  `small` counts fewer than five draws, `many` more than eight, and
+  `subhd` fewer than 1920 × 1080 pixels. `other` includes multiple or
+  missing color slots, MSAA, framebuffer reads, stencil or logic ops.
+  `ubwc0` spans both modes and indicates compression on color slot zero.
+  `sys_bw` counts additional bandwidth selections before debug overrides.
+  Two comparable completed results from the same FBO are required.
+  High coverage, depth stores and multiple draw subpasses stay with
+  the prior policy. Use `A740_FD_BANDWIDTH=0` to isolate this change.
+* **Wait interpretation.** Mesa polls a GL sync before a blocking wait.
+  The FD `client` timer covers nonzero-timeout Gallium fence finishes with
+  a context. It can overlap `producer` and includes worker time. A missing
+  FD timer on Zink gives no measurement of Zink client waits. Neither the
+  GL queue depth nor the identity of an individual pass is in these totals.
+
+For host tests, use a temporary copy of Mesa 3b45ed48 with the common
+Turnip changes and the native patch. The four patch inputs changed by
+the common script are `freedreno_bo_cache.c`, `stw_ext_swapinterval.c`,
+`stw_framebuffer.c` and `stw_st.c`. The KMD source extraction tests
+accept `--kmd`. KMD revision `c55374d` works for both
+`test_ubwc_submit.py` and `test_fd740_waits.py`.
 
 ## MC4 control
 

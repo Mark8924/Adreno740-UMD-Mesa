@@ -51,7 +51,12 @@ HARNESS = r"""
 #define fd_screen_unlock(s) ((void)(s))
 #define util_range_add(r, range, x, endpos) ((range)->start = (x), (range)->end = (endpos))
 #define list_is_empty(x) (!*(x))
-enum { PIPE_BUFFER, PIPE_USAGE_STREAM, PIPE_BIND_VERTEX_BUFFER, PIPE_RESOURCE_FLAG_MAP_PERSISTENT = 4 };
+enum { PIPE_BUFFER, PIPE_USAGE_STREAM, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STAGING,
+       PIPE_RESOURCE_FLAG_MAP_PERSISTENT = 4 };
+enum { FD_EVT_COPY_SOURCE, FD_EVT_COPY_DRAW, FD_EVT_COPY_GUARD, FD_EVT_COPY_BUSY,
+       FD_EVT_COPY_START, FD_EVT_COPY_JOIN, FD_EVT_COPY_BARRIER };
+static unsigned events[7];
+static void fd_wddm_count(unsigned event) { events[event]++; }
 enum { FD_BO_SHARED = 1, FD_BO_NOMAP = 2 };
 struct pipe_context {};
 struct pipe_resource { unsigned target, usage, bind, flags, width0; };
@@ -193,6 +198,33 @@ int main() {
    copy(&owner, &src, &dst, &info);
    assert(flushes == 3 && !owner.batch_nondraw && !run.upload_copies);
    assert(dst.valid_buffer_range.start == 23 && dst.valid_buffer_range.end == 76823);
+
+   // fd_alloc_staging uses private, nonpersistent PIPE_USAGE_STAGING.
+   // Distinct heap allocations both have dummy handle zero.
+   src_track = dst_track = {};
+   v.usage = PIPE_USAGE_STAGING;
+   a.handle = b.handle = 0;
+   assert(allowed());
+   dst.bo = &a; assert(!allowed()); dst.bo = &b;
+   unsigned joins = events[FD_EVT_COPY_JOIN];
+   copy(&owner, &src, &dst, &info);
+   tracking fresh_src = {}, fresh_dst = {};
+   fd_resource src2 = src, dst2 = dst;
+   bo c = {}, d = {};
+   src2.bo = &c; dst2.bo = &d;
+   src2.track = &fresh_src; dst2.track = &fresh_dst;
+   copy(&owner, &src2, &dst2, &info);
+   copy(&owner, &src2, &dst, &info);
+   copy(&owner, &src, &dst2, &info);
+   assert(run.upload_copies == 4 && events[FD_EVT_COPY_JOIN] == joins + 3);
+   assert(!can_batch_upload(&owner, &src, &src2, &info)); // WAR
+   dst2.b.b.usage = PIPE_USAGE_STAGING;
+   assert(!can_batch_upload(&owner, &dst2, &dst, &info)); // RAW
+   fresh_dst.batch_mask |= 1;
+   assert(!can_batch_upload(&owner, &src, &dst2, &info));
+   v.flags = 2; assert(!allowed()); v.flags = 0;
+   finish_uploads(&owner);
+   assert(flushes == 4 && !owner.batch_nondraw);
 }
 """
 
