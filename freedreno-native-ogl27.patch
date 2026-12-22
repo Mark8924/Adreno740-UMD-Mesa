@@ -1412,7 +1412,7 @@ index e5ce65a..8f02127 100644
                      ->stateobj;
           fd6_state_add_group(&emit->state, state, FD6_GROUP_BLEND);
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
-index aa8bf9a..a2a2768 100644
+index aa8bf9a..3759a75 100644
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
 @@ -3,10 +3,21 @@
@@ -1455,12 +1455,70 @@ index aa8bf9a..a2a2768 100644
         (batch->num_draws > 5) || (pfb->samples > 1)) {
        return false;
     }
-@@ -148,6 +167,122 @@ fallback_use_bypass(struct fd_batch *batch)
+@@ -148,6 +167,214 @@ fallback_use_bypass(struct fd_batch *batch)
     return true;
  }
 
 +#ifdef FD_WDDM
 +DEBUG_GET_ONCE_BOOL_OPTION(fd_bandwidth, "A740_FD_BANDWIDTH", true)
++DEBUG_GET_ONCE_BOOL_OPTION(fd_clear_sysmem, "A740_FD_CLEAR_SYSMEM", true)
++
++/* fd6_emit_sysmem_prep handles LRZ, then emit_sysmem_clears uses the
++ * UBWC-aware A2D destination. Only promote complete, single-plane clears.
++ * fd6_clear only splits subpasses after a draw.
++ */
++static enum fd_wddm_event
++clear_decision(struct fd_batch *batch)
++{
++   struct pipe_framebuffer_state *fb = &batch->framebuffer;
++   struct pipe_surface *zs = &fb->zsbuf;
++   if (batch->nondraw || batch->subpass->num_draws ||
++       (batch->subpass->fast_cleared & ~FD_BUFFER_LRZ) != batch->cleared)
++      return FD_EVT_CLEAR_REJ_FAST;
++   if (batch->restore || batch->resolve != batch->cleared ||
++       batch->gmem_reason != FD_GMEM_CLEARS_DEPTH_STENCIL)
++      return FD_EVT_CLEAR_REJ_MASK;
++   if (!fb->width || !fb->height || fb->samples > 1 || fb->layers > 1 ||
++       fb->nr_cbufs > 1 || !zs->texture || zs->nr_samples ||
++       fd_resource_nr_samples(zs->texture) != 1 ||
++       util_framebuffer_get_num_samples(fb) != 1 ||
++       util_framebuffer_get_num_layers(fb) != 1)
++      return FD_EVT_CLEAR_REJ_FB;
++
++   /* gmem_key_init may still add an implicit restore. Check the storage
++    * format too, so a depth-only view cannot hide packed stencil. */
++   if (zs->format != zs->texture->format || fd_resource(zs->texture)->stencil)
++      return FD_EVT_CLEAR_REJ_FORMAT;
++   unsigned required = PIPE_CLEAR_DEPTH;
++   switch (zs->format) {
++   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
++      if (!(batch->cleared & PIPE_CLEAR_STENCIL))
++         return FD_EVT_CLEAR_REJ_PARTIAL;
++      required |= PIPE_CLEAR_STENCIL;
++      break;
++   case PIPE_FORMAT_Z16_UNORM:
++   case PIPE_FORMAT_Z24X8_UNORM:
++   case PIPE_FORMAT_Z32_FLOAT:
++      break;
++   default:
++      return FD_EVT_CLEAR_REJ_FORMAT;
++   }
++
++   if (fb->nr_cbufs) {
++      struct pipe_surface *color = &fb->cbufs[0];
++      if (!color->texture || color->nr_samples ||
++          fd_resource_nr_samples(color->texture) != 1)
++         return FD_EVT_CLEAR_REJ_FB;
++      if (color->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
++          color->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
++          color->format != PIPE_FORMAT_R8G8B8A8_SRGB &&
++          color->format != PIPE_FORMAT_B8G8R8A8_SRGB)
++         return FD_EVT_CLEAR_REJ_FORMAT;
++      required |= PIPE_CLEAR_COLOR0;
++   }
++
++   return batch->cleared == required ? FD_EVT_SYS_CLEAR : FD_EVT_CLEAR_REJ_MASK;
++}
 +
 +/* fd6 loads/stores a packed Z/S surface once for either aspect. */
 +static unsigned
@@ -1472,8 +1530,8 @@ index aa8bf9a..a2a2768 100644
 +          ((mask & PIPE_CLEAR_STENCIL) ? stencil : 0);
 +}
 +
-+static bool
-+bandwidth_bypass(struct fd_batch *batch, struct fd_batch_history *history)
++static enum fd_wddm_event
++bandwidth_decision(struct fd_batch *batch, struct fd_batch_history *history)
 +{
 +   struct pipe_framebuffer_state *fb = &batch->framebuffer;
 +   struct fd_batch_result *cur = batch->autotune_result;
@@ -1481,27 +1539,44 @@ index aa8bf9a..a2a2768 100644
 +   unsigned masks = batch->cleared | batch->restore | batch->resolve;
 +   bool depth = batch->gmem_reason & FD_GMEM_DEPTH_ENABLED;
 +   bool zclear = batch->gmem_reason & FD_GMEM_CLEARS_DEPTH_STENCIL;
-+   if (!batch->num_draws || batch->subpass->num_draws != batch->num_draws ||
-+       fb->nr_cbufs != 1 || !fb->cbufs[0].texture ||
-+       fb->samples > 1 || fb->layers > 1 || (fb->zsbuf.texture && fb->zsbuf.nr_samples) ||
-+       !(batch->resolve & PIPE_CLEAR_COLOR0) || (masks & ~(PIPE_CLEAR_COLOR0 | zs)) ||
-+       (batch->gmem_reason & ~(FD_GMEM_DEPTH_ENABLED | FD_GMEM_CLEARS_DEPTH_STENCIL |
-+                               FD_GMEM_BLEND_ENABLED)) ||
-+       zclear != !!(batch->cleared & zs) ||
-+       ((masks & zs) && !depth && !zclear) ||
-+       batch->cost < batch->num_draws ||
-+       batch->cost > (depth ? 4ULL : 3ULL) * batch->num_draws ||
-+       util_format_is_yuv(fb->cbufs[0].format) ||
-+       util_framebuffer_get_num_samples(fb) != 1 ||
-+       util_framebuffer_get_num_layers(fb) != 1)
-+      return false;
++   if (batch->subpass->num_draws != batch->num_draws)
++      return FD_EVT_BW_REJ_SUBPASS;
++   if (fb->nr_cbufs != 1)
++      return FD_EVT_BW_REJ_CBUFS;
++   if (!fb->cbufs[0].texture)
++      return FD_EVT_BW_REJ_COLOR;
++   if (fb->samples > 1 || util_framebuffer_get_num_samples(fb) != 1 ||
++       (fb->zsbuf.texture && (fb->zsbuf.nr_samples ||
++                              fd_resource_nr_samples(fb->zsbuf.texture) != 1)))
++      return FD_EVT_BW_REJ_SAMPLES;
++   if (fb->layers > 1 || util_framebuffer_get_num_layers(fb) != 1)
++      return FD_EVT_BW_REJ_LAYERS;
++   if (!(batch->resolve & PIPE_CLEAR_COLOR0))
++      return FD_EVT_BW_REJ_RESOLVE;
++   if (masks & ~(PIPE_CLEAR_COLOR0 | zs))
++      return FD_EVT_BW_REJ_MASK;
++   if (batch->gmem_reason & ~(FD_GMEM_DEPTH_ENABLED | FD_GMEM_CLEARS_DEPTH_STENCIL |
++                              FD_GMEM_BLEND_ENABLED))
++      return FD_EVT_BW_REJ_REASON;
++   if (zclear != !!(batch->cleared & zs))
++      return FD_EVT_BW_REJ_ZCLEAR;
++   if ((masks & zs) && !depth && !zclear)
++      return FD_EVT_BW_REJ_ZSTATE;
++   if (batch->cost < batch->num_draws)
++      return FD_EVT_BW_REJ_LOW_COST;
++   if (batch->cost > (depth ? 4ULL : 3ULL) * batch->num_draws)
++      return FD_EVT_BW_REJ_HIGH_COST;
++   if (util_format_is_yuv(fb->cbufs[0].format))
++      return FD_EVT_BW_REJ_YUV;
 +
 +   /* ZPASS misses rejected fragments and one multi-draw counts once.
 +    * Only expand the policy to short Z/S passes, never infer low cost
 +    * from the draw count alone. */
 +   bool use_zs = depth || zclear;
-+   if (use_zs && (!fb->zsbuf.texture || batch->num_draws >= 5))
-+      return false;
++   if (use_zs && !fb->zsbuf.texture)
++      return FD_EVT_BW_REJ_ZBUF;
++   if (use_zs && batch->num_draws >= 5)
++      return FD_EVT_BW_REJ_DRAWS;
 +
 +   /* The same FBO can alternate heavy and light passes. Use the peak
 +    * of at least two comparable completed passes, never wait for one.
@@ -1522,12 +1597,16 @@ index aa8bf9a..a2a2768 100644
 +      peak = MAX2(peak, prev->samples_passed);
 +      matches++;
 +   }
-+   if (matches < 2 || !pixels || pixels > UINT32_MAX || peak > pixels)
-+      return false;
++   if (matches < 2)
++      return FD_EVT_BW_REJ_MATCHES;
++   if (!pixels || pixels > UINT32_MAX)
++      return FD_EVT_BW_REJ_AREA;
++   if (peak > pixels)
++      return FD_EVT_BW_REJ_PEAK;
 +
 +   unsigned color = util_format_get_blocksize(fb->cbufs[0].format);
 +   if (!color)
-+      return false;
++      return FD_EVT_BW_REJ_CPP;
 +
 +   uint64_t loads = (cur->restore & PIPE_CLEAR_COLOR0) ? color : 0;
 +   uint64_t stores = color;
@@ -1541,9 +1620,19 @@ index aa8bf9a..a2a2768 100644
 +                         (util_format_has_stencil(desc) ? PIPE_CLEAR_STENCIL : 0);
 +      unsigned z = rsc->layout.cpp;
 +      unsigned s = rsc->stencil ? rsc->stencil->layout.cpp : 0;
-+      if (!z || (rsc->stencil && !s) || (masks & zs & ~aspects) ||
-+          (depth && !(aspects & PIPE_CLEAR_DEPTH)) || peak > pixels / 2)
-+         return false;
++      if (!z || (rsc->stencil && !s))
++         return FD_EVT_BW_REJ_ZCPP;
++      if ((masks & zs & ~aspects) || (depth && !(aspects & PIPE_CLEAR_DEPTH)))
++         return FD_EVT_BW_REJ_ASPECT;
++
++      /* Restoring and storing both surfaces costs a full color + Z
++       * write even after the 50% tile discount. Use the byte budget
++       * above half coverage, still capped at one frame of ZPASS. */
++      const unsigned cz = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH;
++      bool roundtrip = batch->ctx->screen->gen == 7 && depth && !cur->cleared &&
++                       (cur->restore & cur->resolve & cz) == cz;
++      if (!roundtrip && peak > pixels / 2)
++         return FD_EVT_BW_REJ_HALF;
 +
 +      /* Mirror gmem_key_init's implicit restore without changing the batch.
 +       * A partial packed clear also reads the old pixel in fd6_blitter. */
@@ -1558,7 +1647,7 @@ index aa8bf9a..a2a2768 100644
 +       * seen in this pass, including a possible depth read and write. */
 +      unsigned color_ops = (cur->reasons & FD_GMEM_BLEND_ENABLED) ? 2 : 1;
 +      if (cur->cost > (color_ops + (depth ? 2 : 0)) * cur->draws)
-+         return false;
++         return FD_EVT_BW_REJ_OPS;
 +      draws = peak * (color_ops * color + (depth ? 2 * z : 0));
 +   } else {
 +      draws = (peak * cur->cost / cur->draws) * color;
@@ -1568,21 +1657,59 @@ index aa8bf9a..a2a2768 100644
 +   uint64_t tile = pixels * (loads + stores);
 +   /* Without a clear, fd6 can skip empty bins. Discount the full-frame
 +    * estimate for Z/S passes. Keep the opaque exception color-only. */
-+   if (use_zs && !cur->cleared)
-+      tile /= 2;
-+   return 10 * sys <= 11 * tile + draws ||
-+          (cur->draws < 5 && cur->cost == cur->draws && !cur->reasons);
++   if (cur->draws < 5 && cur->cost == cur->draws && !cur->reasons)
++      return FD_EVT_SYS_BW;
++   if (10 * sys > 11 * tile + draws)
++      return FD_EVT_BW_REJ_BYTES;
++   if (use_zs && !cur->cleared && 10 * sys > 11 * (tile / 2) + draws)
++      return FD_EVT_BW_REJ_DISCOUNT;
++   return FD_EVT_SYS_BW;
 +}
 +#endif
 +
  /**
   * A magic 8-ball that tells the gmem code whether we should do bypass mode
   * for moar fps.
-@@ -177,6 +312,29 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -162,24 +389,67 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+    /* Only enable on gen's that opt-in (and actually have sample-passed
+     * collection wired up:
+     */
+-   if (!batch->ctx->screen->gmem_reason_mask)
+-      return fallback_use_bypass(batch);
+-
+-   if (batch->gmem_reason & ~batch->ctx->screen->gmem_reason_mask)
++   if (!batch->ctx->screen->gmem_reason_mask ||
++       (batch->gmem_reason & ~batch->ctx->screen->gmem_reason_mask)) {
++#ifdef FD_WDDM
++      batch->bypass_event = FD_EVT_BW_REJ_SCREEN;
++#endif
+       return fallback_use_bypass(batch);
++   }
+
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       /* If ms-rtt is involved, force GMEM, as we don't currently
+        * implement a temporary render target that we can MSAA resolve
+        * from
+        */
+-      if (pfb->cbufs[i].texture && pfb->cbufs[i].nr_samples)
++      if (pfb->cbufs[i].texture && pfb->cbufs[i].nr_samples) {
++#ifdef FD_WDDM
++         batch->bypass_event = FD_EVT_BW_REJ_MSRT;
++#endif
           return fallback_use_bypass(batch);
++      }
++   }
++
++#ifdef FD_WDDM
++   /* Skip ZPASS collection for a known clear, keeping it out of the
++    * five-result draw history. Leave other cases to the normal tuner. */
++   if (!batch->num_draws && (batch->cleared & PIPE_CLEAR_DEPTH) &&
++       batch->ctx->screen->gen == 7 && debug_get_option_fd_clear_sysmem()) {
++      batch->bypass_event = clear_decision(batch);
++      if (batch->bypass_event == FD_EVT_SYS_CLEAR)
++         return true;
     }
 
-+#ifdef FD_WDDM
 +   /* One indexed multi-draw counts once. A color write plus depth test
 +    * and write costs three, even when the initial clears avoid all loads.
 +    * Leave restore traffic and longer passes to the normal tuner.
@@ -1606,18 +1733,31 @@ index aa8bf9a..a2a2768 100644
 +#endif
 +
     struct fd_batch_history *history = get_history(at, batch);
-    if (!history)
+-   if (!history)
++   if (!history) {
++#ifdef FD_WDDM
++      if (batch->num_draws)
++         batch->bypass_event = FD_EVT_BW_REJ_HISTORY;
++#endif
        return fallback_use_bypass(batch);
-@@ -189,8 +347,17 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
++   }
+
+    batch->autotune_result = get_result(at, history);
+    batch->autotune_result->cost = batch->cost;
+@@ -189,8 +459,21 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
     if (use_bypass)
        return true;
 
 +#ifdef FD_WDDM
-+   if (debug_get_option_fd_bandwidth() && bandwidth_bypass(batch, history)) {
-+      fd_wddm_count(FD_EVT_SYS_BW);
-+      if (batch->resolve & PIPE_CLEAR_DEPTH)
-+         fd_wddm_count(FD_EVT_SYS_BW_Z);
-+      return true;
++   if (batch->num_draws) {
++      batch->bypass_event = debug_get_option_fd_bandwidth() ?
++         bandwidth_decision(batch, history) : FD_EVT_BW_REJ_OFF;
++      if (batch->bypass_event == FD_EVT_SYS_BW) {
++         fd_wddm_count(FD_EVT_SYS_BW);
++         if (batch->resolve & PIPE_CLEAR_DEPTH)
++            fd_wddm_count(FD_EVT_SYS_BW_Z);
++         return true;
++      }
 +   }
 +#endif
 +
@@ -1627,7 +1767,7 @@ index aa8bf9a..a2a2768 100644
 
        // TODO we should account for clears somehow
        // TODO should we try to notice if there is a drastic change from
-@@ -207,6 +374,8 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -207,6 +490,8 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
         */
        if (avg_samples < 500.0f)
           return true;
@@ -1636,7 +1776,7 @@ index aa8bf9a..a2a2768 100644
 
        /* Cost-per-sample is an estimate for the average number of reads+
         * writes for a given passed sample.
-@@ -215,7 +384,7 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -215,7 +500,7 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
        sample_cost /= batch->num_draws;
 
        float total_draw_cost = (avg_samples * sample_cost) / batch->num_draws;
@@ -1674,7 +1814,7 @@ index 0c3c39e..5b4bf4b 100644
 
     if (track->write_batch == batch)
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
-index 994b60c..4402515 100644
+index 994b60c..1802c91 100644
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.h
 @@ -109,6 +109,9 @@ struct fd_batch {
@@ -1687,6 +1827,17 @@ index 994b60c..4402515 100644
     /* is this a non-draw batch (ie compute/blit which has no pfb state)? */
     bool nondraw : 1;
     bool needs_flush : 1;
+@@ -127,6 +130,10 @@ struct fd_batch {
+     * passing GMEM.
+     */
+    BITMASK_ENUM(fd_gmem_reason) gmem_reason;
++#ifdef FD_WDDM
++   /* Report the first failed policy check only if this batch ran tiled. */
++   enum fd_wddm_event bypass_event;
++#endif
+
+    /* At submit time, once we've decided that this batch will use GMEM
+     * rendering, the appropriate gmem state is looked up:
 diff --git a/src/gallium/drivers/freedreno/freedreno_blitter.c b/src/gallium/drivers/freedreno/freedreno_blitter.c
 index cf66d33..4a2eb5b 100644
 --- a/src/gallium/drivers/freedreno/freedreno_blitter.c
@@ -2133,7 +2284,7 @@ index b0638e1..fb032c7 100644
  
  /* ctx may be NULL for fences created from the screen.  Such a fence holds a
 diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
-index accf366..4664cde 100644
+index accf366..173f276 100644
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.c
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
 @@ -731,6 +731,10 @@ flush_ring(struct fd_batch *batch)
@@ -2157,7 +2308,7 @@ index accf366..4664cde 100644
 
     if (batch->nondraw) {
        DBG("%p: rendering non-draw", batch);
-@@ -846,6 +853,67 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+@@ -846,6 +853,77 @@ fd_gmem_render_tiles(struct fd_batch *batch)
        ctx->stats.batch_gmem++;
     }
 
@@ -2165,6 +2316,11 @@ index accf366..4664cde 100644
 +   if (start) {
 +      fd_wddm_trace_end(batch->nondraw ? FD_WDDM_NONDRAW :
 +                        sysmem ? FD_WDDM_SYSMEM : FD_WDDM_GMEM, start);
++      if (sysmem && !batch->nondraw && batch->bypass_event == FD_EVT_SYS_CLEAR) {
++         fd_wddm_count(FD_EVT_SYS_CLEAR);
++         if (!pfb->nr_cbufs)
++            fd_wddm_count(FD_EVT_SYS_CLEAR_ZONLY);
++      }
 +      if (!sysmem && !batch->nondraw) {
 +         /* Overlapping attributes of passes that actually ran tiled. */
 +         if (batch->cleared)
@@ -2183,10 +2339,15 @@ index accf366..4664cde 100644
 +            fd_wddm_count(FD_EVT_GM_MANY);
 +         if (batch->num_draws < 5)
 +            fd_wddm_count(FD_EVT_GM_SMALL);
-+         if (!batch->num_draws)
++         if (!batch->num_draws) {
 +            fd_wddm_count(FD_EVT_GM_ZERO);
-+         else if (batch->num_draws < 5 && (batch->resolve & PIPE_CLEAR_DEPTH))
++            if (batch->bypass_event >= FD_EVT_CLEAR_REJ_FAST)
++               fd_wddm_count(batch->bypass_event);
++         } else if (batch->num_draws < 5 && (batch->resolve & PIPE_CLEAR_DEPTH)) {
 +            fd_wddm_count(FD_EVT_GM_ZSMALL);
++            if (batch->bypass_event >= FD_EVT_BW_REJ_SCREEN)
++               fd_wddm_count(batch->bypass_event);
++         }
 +         if (batch->cleared & PIPE_CLEAR_DEPTH)
 +            fd_wddm_count(FD_EVT_GM_ZCLEAR);
 +         if (batch->restore & PIPE_CLEAR_DEPTH)

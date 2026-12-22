@@ -21,7 +21,7 @@ def main():
     header = (shim / "fd_wddm_compat.h").read_text()
     trace = (shim / "fd_wddm.c").read_text()
     tuner = (fd / "freedreno_autotune.c").read_text()
-    source = PRELUDE + section(header, "enum fd_wddm_event {", "void fd_wddm_count(")
+    source = PRELUDE.replace("/* events */", section(header, "enum fd_wddm_event {", "void fd_wddm_count("))
     source += section(trace, "static unsigned events[", "static void\nrecord_time(")
     source += "static void dump(void) {\n"
     source += section(trace, "      static const char *const event_names[]", "      unsigned n = ops[")
@@ -34,7 +34,7 @@ static void classify(struct fd_batch *batch, bool sysmem) {
    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
    if (fd_wddm_trace_begin()) {
 """
-    source += section(gmem, "      if (!sysmem && !batch->nondraw)", "      /* Classify color")
+    source += section(gmem, "      if (sysmem && !batch->nondraw && batch->bypass_event", "      /* Classify color")
     source += "   }\n}\n" + TESTS
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "bandwidth"
@@ -49,6 +49,7 @@ static void classify(struct fd_batch *batch, bool sysmem) {
             expected = (" gm_clear=1 gm_restore=1 gm_small=2 gm_other=2"
                         " gm_zstore=1 gm_mrt=1 gm_nocolor=1 gm_fbread=1 gm_stencil=1"
                         " gm_logicop=1 gm_msaa=1 gm_zclear=1 gm_zrestore=1 gm_zero=1 gm_zsmall=1"
+                        " sys_clear=1 sys_clear_zonly=1 bw_rej_screen=1 clear_rej_partial=1"
                         " kick_frame=1 sys_bw=1")
             assert result.stderr == (expected if mode == "1" else ""), result.stderr
 
@@ -59,11 +60,14 @@ PRELUDE = r"""
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+/* events */
 #define FD_WDDM 1
 #define MAX2(x,y) ((x) > (y) ? (x) : (y))
 #define DBG(...) do { if (0) printf(__VA_ARGS__); } while (0)
-static bool enabled = true;
-#define DEBUG_GET_ONCE_BOOL_OPTION(id, name, def) static bool debug_get_option_##id(void) { return enabled; }
+static bool enabled = true, clear_enabled = true, have_history = true;
+#define DEBUG_GET_ONCE_BOOL_OPTION(id, name, def) static bool debug_get_option_##id(void) { \
+   assert(def); return strcmp(name, "A740_FD_CLEAR_SYSMEM") ? enabled : clear_enabled; }
 #define DEBUG_GET_ONCE_NUM_OPTION(id, name, def) static unsigned debug_get_option_##id(void) { return def; }
 static int esc_log = -1, clocks;
 typedef struct { int64_t QuadPart; } LARGE_INTEGER;
@@ -72,7 +76,16 @@ enum { FD_GMEM_CLEARS_DEPTH_STENCIL = 1, FD_GMEM_DEPTH_ENABLED = 2,
        FD_GMEM_STENCIL_ENABLED = 4, FD_GMEM_BLEND_ENABLED = 8,
        FD_GMEM_LOGICOP_ENABLED = 16, FD_GMEM_FB_READ = 32 };
 enum { PIPE_CLEAR_DEPTH = 1, PIPE_CLEAR_STENCIL = 2, PIPE_CLEAR_COLOR0 = 4 };
-struct fd_resource { struct { unsigned cpp; } layout; struct fd_resource *stencil; };
+enum { FD_BUFFER_LRZ = 1 << 15 };
+enum { PIPE_FORMAT_Z32_FLOAT, PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_Z16_UNORM,
+       PIPE_FORMAT_Z24X8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM,
+       PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_B8G8R8A8_SRGB };
+struct fd_resource {
+   struct { unsigned cpp; } layout;
+   struct fd_resource *stencil;
+   unsigned format, nr_samples;
+};
+#define fd_resource_nr_samples(r) MAX2(1u, (r)->nr_samples)
 struct util_format_description { bool depth, stencil; };
 static const struct util_format_description formats[] = {{true, false}, {true, true}};
 static struct fd_resource color, zbuf, stencil;
@@ -82,9 +95,10 @@ static struct fd_resource color, zbuf, stencil;
 #define util_format_has_stencil(d) ((d)->stencil)
 #define util_format_get_blocksize(f) (f)
 #define util_format_is_yuv(f) ((f) == 99)
+struct pipe_surface { struct fd_resource *texture; unsigned nr_samples, format; };
 struct pipe_framebuffer_state {
    unsigned width, height, layers, samples, nr_cbufs, actual_samples, actual_layers;
-   struct { struct fd_resource *texture; unsigned nr_samples, format; } cbufs[8], zsbuf;
+   struct pipe_surface cbufs[8], zsbuf;
 };
 #define util_framebuffer_get_num_samples(f) ((f)->actual_samples)
 #define util_framebuffer_get_num_layers(f) ((f)->actual_layers)
@@ -95,19 +109,20 @@ struct fd_batch_result {
 };
 struct fd_batch_history { unsigned num_results; struct fd_batch_result *results; };
 struct fd_autotune { struct fd_batch_history history; struct fd_batch_result cur; };
-struct screen { unsigned gmem_reason_mask; };
+struct screen { unsigned gmem_reason_mask, gen; };
 struct context { struct screen *screen; };
-struct subpass { unsigned num_draws; };
+struct subpass { unsigned num_draws, fast_cleared; };
 struct fd_batch {
    struct context *ctx;
    struct pipe_framebuffer_state framebuffer;
    struct fd_batch_result *autotune_result;
    struct subpass *subpass;
    bool nondraw;
+   enum fd_wddm_event bypass_event;
    unsigned num_draws, cost, cleared, restore, resolve, gmem_reason, hash;
 };
 #define process_results(at) ((void)(at))
-#define get_history(at,b) (&(at)->history)
+#define get_history(at,b) (have_history ? &(at)->history : NULL)
 #define get_result(at,h) (&(at)->cur)
 #define list_for_each_entry(type,it,head,field) for (type *it = *(head); it; it = it->next)
 """
@@ -115,11 +130,13 @@ struct fd_batch {
 TESTS = r"""
 static struct fd_autotune at;
 static struct subpass sub;
-static struct screen screen = {31};
+static struct screen screen = {31, 7};
 static struct context ctx = {&screen};
 static struct fd_batch b;
 static struct fd_batch_result prev[2];
 static bool bypass(void) {
+   b.bypass_event = 0;
+   b.autotune_result = NULL;
    at.cur = (struct fd_batch_result){0};
    return fd_autotune_use_bypass(&at, &b);
 }
@@ -153,7 +170,9 @@ static void test_zs(bool log) {
    measure(300000);
    assert(bypass() && events[FD_EVT_SYS_BW_Z] == (unsigned)log);
    enabled = false; assert(!bypass()); enabled = true;
-   prev[1].samples_passed = 500001; assert(!bypass());
+   prev[1].samples_passed = 500001; assert(bypass());
+   prev[1].samples_passed = 814814; assert(bypass());
+   prev[1].samples_passed++; assert(!bypass() && b.bypass_event == FD_EVT_BW_REJ_DISCOUNT);
    prev[1].samples_passed = 300000;
    prev[1].resolve = c; assert(!bypass());
    prev[1].resolve = c | z;
@@ -214,6 +233,147 @@ static void test_zs(bool log) {
    measure(20000); assert(bypass());
    prev[0].samples_passed = UINT64_MAX; assert(!bypass());
 }
+static void check_rejection(enum fd_wddm_event reason, bool log) {
+   memset(events, 0, sizeof(events));
+   bool selected = bypass();
+   if (selected || b.bypass_event != reason)
+      fprintf(stderr, "expected rejection %d, got %d, bypass=%d\n", reason, b.bypass_event, selected);
+   assert(!selected && b.bypass_event == reason);
+   classify(&b, true);  // SYSMEM override must suppress the GMEM diagnosis.
+   for (unsigned i = FD_EVT_BW_REJ_SCREEN; i < FD_EVT_COUNT; ++i)
+      assert(!events[i]);
+   classify(&b, false);
+   assert(events[b.num_draws ? FD_EVT_GM_ZSMALL : FD_EVT_GM_ZERO] == (unsigned)log);
+   for (unsigned i = FD_EVT_BW_REJ_SCREEN; i < FD_EVT_COUNT; ++i)
+      assert(events[i] == (unsigned)(log && i == reason));
+}
+static void test_clears(bool log) {
+   const unsigned z = PIPE_CLEAR_DEPTH, s = PIPE_CLEAR_STENCIL, c = PIPE_CLEAR_COLOR0;
+   at.history = (struct fd_batch_history){0};
+   sub = (struct subpass){.fast_cleared = z | FD_BUFFER_LRZ};
+   b = (struct fd_batch){.ctx = &ctx, .subpass = &sub,
+      .framebuffer = {.width = 3048, .height = 2032, .actual_layers = 1, .actual_samples = 1,
+                      .zsbuf = {&zbuf, 0, PIPE_FORMAT_Z32_FLOAT}},
+      .cleared = z, .resolve = z, .gmem_reason = FD_GMEM_CLEARS_DEPTH_STENCIL};
+   struct pipe_framebuffer_state *fb = &b.framebuffer;
+   enabled = false;
+   assert(bypass() && !b.autotune_result && sub.fast_cleared == (z | FD_BUFFER_LRZ));
+   assert(b.bypass_event == FD_EVT_SYS_CLEAR);
+   classify(&b, true);
+   assert(events[FD_EVT_SYS_CLEAR] == (unsigned)log && events[FD_EVT_SYS_CLEAR_ZONLY] == (unsigned)log);
+   enabled = true;
+   clear_enabled = false; assert(!bypass() && b.autotune_result); clear_enabled = true;
+   screen.gen = 6; assert(!bypass()); screen.gen = 7;
+   screen.gmem_reason_mask = 0; assert(!bypass()); screen.gmem_reason_mask = 31;
+   fb->samples = fb->layers = 1;
+   fb->zsbuf.format = zbuf.format = PIPE_FORMAT_Z16_UNORM;
+   sub.fast_cleared = z; assert(bypass());
+   fb->zsbuf.format = zbuf.format = PIPE_FORMAT_Z24X8_UNORM; assert(bypass());
+   zbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   check_rejection(FD_EVT_CLEAR_REJ_FORMAT, log);
+   fb->zsbuf.format = zbuf.format;
+   check_rejection(FD_EVT_CLEAR_REJ_PARTIAL, log);
+   assert(!b.restore && b.resolve == z);
+   b.cleared = sub.fast_cleared = z | s;
+   check_rejection(FD_EVT_CLEAR_REJ_MASK, log);
+   b.resolve = z | s; assert(bypass());
+   zbuf.stencil = &stencil; check_rejection(FD_EVT_CLEAR_REJ_FORMAT, log); zbuf.stencil = NULL;
+   fb->zsbuf.texture = NULL; check_rejection(FD_EVT_CLEAR_REJ_FB, log); fb->zsbuf.texture = &zbuf;
+   b.restore = s; check_rejection(FD_EVT_CLEAR_REJ_MASK, log); b.restore = 0;
+   b.gmem_reason |= FD_GMEM_BLEND_ENABLED; check_rejection(FD_EVT_CLEAR_REJ_MASK, log);
+   b.gmem_reason = FD_GMEM_CLEARS_DEPTH_STENCIL;
+   sub.num_draws = 1; check_rejection(FD_EVT_CLEAR_REJ_FAST, log); sub.num_draws = 0;
+   sub.fast_cleared = z; check_rejection(FD_EVT_CLEAR_REJ_FAST, log);
+   sub.fast_cleared = b.cleared = b.resolve = z | s | c;
+   check_rejection(FD_EVT_CLEAR_REJ_MASK, log);  // no color attachment
+   fb->nr_cbufs = 1; check_rejection(FD_EVT_CLEAR_REJ_FB, log);
+   fb->cbufs[0].texture = &color;
+   for (unsigned i = PIPE_FORMAT_R8G8B8A8_UNORM; i <= PIPE_FORMAT_B8G8R8A8_SRGB; ++i) {
+      fb->cbufs[0].format = i;
+      assert(bypass() && !b.autotune_result);
+   }
+   classify(&b, true);
+   assert(events[FD_EVT_SYS_CLEAR] == (unsigned)log && !events[FD_EVT_SYS_CLEAR_ZONLY]);
+   fb->cbufs[0].format = 99; check_rejection(FD_EVT_CLEAR_REJ_FORMAT, log);
+   fb->cbufs[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   unsigned *fields[] = {&fb->samples, &fb->layers, &fb->actual_samples, &fb->actual_layers,
+                         &fb->nr_cbufs, &fb->zsbuf.nr_samples, &zbuf.nr_samples, &color.nr_samples};
+   for (unsigned i = 0; i < sizeof(fields)/sizeof(*fields); ++i) {
+      unsigned old = *fields[i];
+      *fields[i] = 2; check_rejection(FD_EVT_CLEAR_REJ_FB, log); *fields[i] = old;
+   }
+   fb->cbufs[0].nr_samples = 2; assert(!bypass()); fb->cbufs[0].nr_samples = 0;
+   fb->zsbuf.format = zbuf.format = PIPE_FORMAT_Z32_FLOAT;
+   check_rejection(FD_EVT_CLEAR_REJ_MASK, log);  // no stencil aspect
+   sub.fast_cleared = b.cleared = b.resolve = z | c;
+   assert(bypass());
+   b.nondraw = true; assert(!bypass()); b.nondraw = false;
+   sub.fast_cleared = b.cleared = b.resolve = z;
+   check_rejection(FD_EVT_CLEAR_REJ_MASK, log);  // uncleared color
+   sub.fast_cleared = b.cleared = b.resolve = c;
+   b.gmem_reason = 0; assert(!bypass());
+   sub.fast_cleared = 0;
+}
+static void test_rejections(bool log) {
+   const unsigned z = PIPE_CLEAR_DEPTH, c = PIPE_CLEAR_COLOR0;
+   const unsigned depth = FD_GMEM_DEPTH_ENABLED, blend = FD_GMEM_BLEND_ENABLED;
+   zbuf.layout.cpp = 4;
+   setup(1000, 1000, 1, 4, depth | blend, 0, c | z, 600000);
+   b.resolve = c | z;
+   struct pipe_framebuffer_state *fb = &b.framebuffer;
+   check_rejection(FD_EVT_BW_REJ_MATCHES, log);
+   measure(611111); assert(bypass());
+   screen.gen = 6; check_rejection(FD_EVT_BW_REJ_HALF, log); screen.gen = 7;
+   zbuf.nr_samples = 4; check_rejection(FD_EVT_BW_REJ_SAMPLES, log); zbuf.nr_samples = 0;
+   prev[0].samples_passed++; check_rejection(FD_EVT_BW_REJ_DISCOUNT, log);
+   prev[0].samples_passed = 1000001; check_rejection(FD_EVT_BW_REJ_PEAK, log);
+   prev[0].samples_passed = 611111;
+   fb->width = 0; check_rejection(FD_EVT_BW_REJ_AREA, log); fb->width = 1000;
+   fb->cbufs[0].format = 0; check_rejection(FD_EVT_BW_REJ_CPP, log);
+   fb->cbufs[0].format = 99; check_rejection(FD_EVT_BW_REJ_YUV, log); fb->cbufs[0].format = 4;
+   zbuf.layout.cpp = 0; check_rejection(FD_EVT_BW_REJ_ZCPP, log); zbuf.layout.cpp = 4;
+   enabled = false; check_rejection(FD_EVT_BW_REJ_OFF, log); enabled = true;
+   have_history = false; check_rejection(FD_EVT_BW_REJ_HISTORY, log); have_history = true;
+   sub.num_draws = 0; check_rejection(FD_EVT_BW_REJ_SUBPASS, log); sub.num_draws = 1;
+   fb->nr_cbufs = 0; check_rejection(FD_EVT_BW_REJ_CBUFS, log); fb->nr_cbufs = 1;
+   fb->cbufs[0].texture = NULL; check_rejection(FD_EVT_BW_REJ_COLOR, log); fb->cbufs[0].texture = &color;
+   fb->cbufs[0].nr_samples = 2; check_rejection(FD_EVT_BW_REJ_MSRT, log); fb->cbufs[0].nr_samples = 0;
+   fb->zsbuf.nr_samples = 2; check_rejection(FD_EVT_BW_REJ_SAMPLES, log); fb->zsbuf.nr_samples = 0;
+   fb->layers = 2; check_rejection(FD_EVT_BW_REJ_LAYERS, log); fb->layers = 1;
+   fb->zsbuf.texture = NULL; check_rejection(FD_EVT_BW_REJ_ZBUF, log); fb->zsbuf.texture = &zbuf;
+   b.cost = 0;
+   // Legacy total_draw_cost can still select SYSMEM after a bandwidth rejection.
+   assert(bypass() && b.bypass_event == FD_EVT_BW_REJ_LOW_COST);
+   classify(&b, true); assert(!events[FD_EVT_BW_REJ_LOW_COST]);
+   at.history = (struct fd_batch_history){0};
+   check_rejection(FD_EVT_BW_REJ_LOW_COST, log);
+   b.cost = 5; check_rejection(FD_EVT_BW_REJ_HIGH_COST, log); b.cost = 4;
+   b.resolve = z; check_rejection(FD_EVT_BW_REJ_RESOLVE, log);
+   b.resolve = c | z | (c << 1); check_rejection(FD_EVT_BW_REJ_MASK, log); b.resolve = c | z;
+   b.gmem_reason = depth | FD_GMEM_FB_READ; check_rejection(FD_EVT_BW_REJ_SCREEN, log);
+   b.gmem_reason = depth | FD_GMEM_LOGICOP_ENABLED; check_rejection(FD_EVT_BW_REJ_REASON, log);
+   b.gmem_reason = FD_GMEM_CLEARS_DEPTH_STENCIL; check_rejection(FD_EVT_BW_REJ_ZCLEAR, log);
+   b.gmem_reason = 0; b.cleared = c; check_rejection(FD_EVT_BW_REJ_ZSTATE, log);
+   b.cleared = 0; b.gmem_reason = depth;
+   measure(300000); check_rejection(FD_EVT_BW_REJ_OPS, log);
+   b.cost = 3;
+   b.restore |= PIPE_CLEAR_STENCIL;
+   measure(300000); check_rejection(FD_EVT_BW_REJ_ASPECT, log);
+   b.restore = z;
+   measure(500001); check_rejection(FD_EVT_BW_REJ_HALF, log);
+   b.restore = c; measure(500001); check_rejection(FD_EVT_BW_REJ_HALF, log);
+   b.restore = c | z; b.resolve = c;
+   measure(500001); assert(!bypass() && b.bypass_event == FD_EVT_BW_REJ_HALF);
+   b.resolve = c | z; b.cleared = c | z; b.restore = 0;
+   b.gmem_reason |= FD_GMEM_CLEARS_DEPTH_STENCIL;
+   measure(300000); check_rejection(FD_EVT_BW_REJ_BYTES, log);
+   b.num_draws = sub.num_draws = 9; b.cost = 27;
+   b.cleared = 0; b.restore = c | z; b.gmem_reason = depth;
+   measure(500000); assert(!bypass() && b.bypass_event == FD_EVT_BW_REJ_DRAWS);
+   memset(events, 0, sizeof(events));
+   classify(&b, false);
+   assert(!events[FD_EVT_GM_ZSMALL] && !events[FD_EVT_BW_REJ_DRAWS]);
+}
 static void test_counters(void) {
    b = (struct fd_batch){.framebuffer = {.width = 1920, .height = 1080, .nr_cbufs = 2, .samples = 4},
       .num_draws = 2, .resolve = PIPE_CLEAR_DEPTH, .cleared = PIPE_CLEAR_DEPTH,
@@ -223,9 +383,13 @@ static void test_counters(void) {
    b.nondraw = true;
    classify(&b, false);
    b.nondraw = false;
+   b.bypass_event = FD_EVT_BW_REJ_SCREEN;
    classify(&b, false);
    b = (struct fd_batch){.framebuffer = {.width = 1920, .height = 1080}};
+   b.bypass_event = FD_EVT_CLEAR_REJ_PARTIAL;
    classify(&b, false);
+   b.bypass_event = FD_EVT_SYS_CLEAR;
+   classify(&b, true);
    dump();
    dump();
 }
@@ -273,6 +437,8 @@ int main(void) {
    b.cleared = c;
    assert(!bypass());
    test_zs(log);
+   test_clears(log);
+   test_rejections(log);
 }
 """
 

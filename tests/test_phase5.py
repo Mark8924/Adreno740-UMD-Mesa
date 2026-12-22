@@ -23,6 +23,8 @@ def main():
     wsi = (src / "vulkan/wsi/wsi_common_win32.cpp").read_text()
     # A fallthrough to Mesa's history lookup means no small-pass override.
     source = HARNESS.replace("/* option */", section(fd, "DEBUG_GET_ONCE_BOOL_OPTION(", "\n#endif"))
+    compat = (src / "freedreno/drm/wddm/fd_wddm_compat.h").read_text()
+    source = source.replace("/* events */", section(compat, "enum fd_wddm_event {", "void fd_wddm_count("))
     source = source.replace("/* blend */", section(
         emit, "         if (pfb->nr_cbufs == 1)", "#endif"))
     source = source.replace("/* autotune */", section(
@@ -76,12 +78,17 @@ struct pipe_framebuffer_state {
 #define util_framebuffer_get_num_samples(fb) ((fb)->actual_samples)
 #define util_framebuffer_get_num_layers(fb) ((fb)->actual_layers)
 struct fd_autotune {};
-struct screen_state { unsigned gmem_reason_mask; };
+/* events */
+// Zero-draw policy is exercised in test_fd740_bandwidth.py.
+#define debug_get_option_fd_clear_sysmem() false
+#define clear_decision(batch) FD_EVT_CLEAR_REJ_FAST
+struct screen_state { unsigned gmem_reason_mask, gen; };
 struct context { screen_state *screen; };
 struct fd_batch {
    context *ctx;
    pipe_framebuffer_state framebuffer;
    unsigned num_draws, cost, gmem_reason, cleared, restore;
+   fd_wddm_event bypass_event;
 };
 #define process_results(at) ((void)(at))
 #define fallback_use_bypass(batch) false

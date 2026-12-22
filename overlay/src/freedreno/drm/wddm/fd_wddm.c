@@ -1759,6 +1759,18 @@ esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
          "gm_zclear", "gm_zrestore", "gm_zero",
          "gm_zsmall", "sys_bw_z", "wait_ctx",
          "wait_noctx", "wait_drm",
+         "sys_clear", "sys_clear_zonly", "bw_rej_screen",
+         "bw_rej_msrt", "bw_rej_history", "bw_rej_off",
+         "bw_rej_subpass", "bw_rej_cbufs", "bw_rej_color",
+         "bw_rej_samples", "bw_rej_layers", "bw_rej_resolve",
+         "bw_rej_mask", "bw_rej_reason", "bw_rej_zclear",
+         "bw_rej_zstate", "bw_rej_low_cost", "bw_rej_high_cost",
+         "bw_rej_yuv", "bw_rej_zbuf", "bw_rej_draws",
+         "bw_rej_matches", "bw_rej_area", "bw_rej_peak",
+         "bw_rej_cpp", "bw_rej_zcpp", "bw_rej_aspect",
+         "bw_rej_half", "bw_rej_ops", "bw_rej_discount",
+         "bw_rej_bytes", "clear_rej_fast", "clear_rej_mask",
+         "clear_rej_fb", "clear_rej_format", "clear_rej_partial",
       };
       _Static_assert(sizeof(event_names) / sizeof(event_names[0]) == FD_EVT_COUNT, "event names");
       for (unsigned i = 0; i < FD_EVT_COUNT; i++) {
